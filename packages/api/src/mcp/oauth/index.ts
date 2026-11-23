@@ -1,4 +1,5 @@
 export * from './types';
+export * from './dpop';
 export * from './handler';
 export * from './tokens';
 export * from './detectOAuth';
