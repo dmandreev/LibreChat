@@ -22,7 +22,7 @@ import { SESSION_RAIL_ID } from './state';
 import { useLocalize } from '~/hooks';
 import SessionRow from './Row';
 import { cn } from '~/utils';
-import Files from './Files';
+import Files from './Panel';
 
 const isActive = (row: TaskRow) => row.status === 'running' || row.status === 'stopping';
 

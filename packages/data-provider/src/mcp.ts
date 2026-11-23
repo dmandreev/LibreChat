@@ -145,6 +145,30 @@ const OAuthOptionsBaseSchema = z.object({
       alg: z.literal('ES256').optional(),
     })
     .optional(),
+  /** Optional least-privilege scope selection from signed OpenID claims. */
+  scope_claims: z
+    .object({
+      source: z.enum(['id_token', 'access_token']),
+      claim: z
+        .string()
+        .regex(/^[\w-]+(?:\.[\w-]+)*$/)
+        .max(128),
+      mapping: z
+        .record(z.string(), z.string().regex(/^\S+(?:\s+\S+)*$/))
+        .superRefine((mapping, context) => {
+          if (Object.keys(mapping).length > 64) {
+            context.addIssue({
+              code: 'too_big',
+              maximum: 64,
+              type: 'array',
+              origin: 'array',
+              inclusive: true,
+            });
+          }
+        }),
+    })
+    .strict()
+    .optional(),
   /** Optional CIBA poll-mode lifecycle for exact MCP operations. */
   ciba: z
     .object({

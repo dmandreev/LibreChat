@@ -34,6 +34,7 @@ import {
   ReauthenticationRequiredError,
   requireDpopSession,
   resolveOboToken,
+  resolveOAuthScope,
   storedDpopBinding,
 } from '~/mcp/oauth';
 import {
@@ -685,7 +686,7 @@ export class MCPConnectionFactory {
   ) {
     this.serverDefinition = basic.serverDefinition ?? basic.serverConfig;
     this.resolveRequestHeaders = basic.resolveRequestHeaders;
-    this.serverConfig = basic.skipEnvProcessing
+    const config = basic.skipEnvProcessing
       ? basic.serverConfig
       : processMCPEnv({
           user: options?.user,
@@ -694,6 +695,12 @@ export class MCPConnectionFactory {
           options: basic.serverConfig,
           customUserVars: options?.customUserVars,
         });
+    this.serverConfig = config.oauth?.scope_claims
+      ? {
+          ...config,
+          oauth: { ...config.oauth, scope: resolveOAuthScope(config.oauth, options?.user) },
+        }
+      : config;
     this.serverName = basic.serverName;
     this.useSSRFProtection = basic.useSSRFProtection === true;
     this.allowedDomains = basic.allowedDomains;

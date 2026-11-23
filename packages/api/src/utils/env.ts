@@ -638,6 +638,7 @@ export function processMCPEnv(params: {
           endpoint?: string;
           return_to?: string;
         }
+      | NonNullable<MCPOptions['oauth']>['scope_claims']
       | undefined
     > = {};
     for (const [key, originalValue] of Object.entries(newObj.oauth)) {
