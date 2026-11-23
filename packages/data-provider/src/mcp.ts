@@ -145,6 +145,16 @@ const OAuthOptionsBaseSchema = z.object({
       alg: z.literal('ES256').optional(),
     })
     .optional(),
+  /** Optional CIBA poll-mode lifecycle for exact MCP operations. */
+  ciba: z
+    .object({
+      enabled: z.boolean().optional(),
+      pollIntervalMs: z.number().int().min(1000).max(60000).optional(),
+      requestTimeoutMs: z.number().int().min(100).max(60000).optional(),
+      approvalTimeoutMs: z.number().int().min(1000).max(300000).optional(),
+      maxGrantSeconds: z.number().int().min(1).max(300).optional(),
+    })
+    .optional(),
   /** OAuth revocation endpoint (optional - can be auto-discovered) */
   revocation_endpoint: z
     .string()

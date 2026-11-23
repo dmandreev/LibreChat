@@ -801,6 +801,13 @@ actions:
 #       dpop:
 #         mode: required
 #         alg: ES256
+#       # Optional CIBA poll lifecycle for exact operations; enable only with a provider adapter.
+#       ciba:
+#         enabled: false
+#         pollIntervalMs: 5000
+#         requestTimeoutMs: 10000
+#         approvalTimeoutMs: 300000
+#         maxGrantSeconds: 120
 #   private-openid:
 #     type: streamable-http
 #     url: https://mcp.example.com/mcp

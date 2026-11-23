@@ -30,6 +30,16 @@ export type {
   SlackInstallGeneration,
 } from './models/slackWorkspace';
 export { createResponseStorage, sameResponseTerminalReceipt } from './methods/response';
+export { createCibaOperationStore } from './methods/cibaOperation';
+export type {
+  CibaCreateResult,
+  CibaOperationScope,
+  CibaOperationCreateInput,
+  CibaOperationByOperationScope,
+  CibaOperationRecord,
+  CibaOperationState,
+  CibaOperationStore,
+} from './methods/cibaOperation';
 export {
   createSubscriptionGrantStorage,
   createAgentKeyMCPConsentStorage,

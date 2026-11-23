@@ -1,5 +1,6 @@
 export * from './types';
 export * from './dpop';
+export * from './ciba';
 export * from './handler';
 export * from './tokens';
 export * from './detectOAuth';

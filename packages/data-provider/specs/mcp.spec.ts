@@ -808,6 +808,43 @@ describe('MCP schemas', () => {
       expect(invalid.success).toBe(false);
     });
 
+    it('should accept bounded CIBA settings while leaving it disabled by default', () => {
+      const enabled = MCPOptionsSchema.safeParse({
+        type: 'streamable-http',
+        url: 'https://mcp-server.com/http',
+        oauth: {
+          ciba: {
+            enabled: true,
+            pollIntervalMs: 5000,
+            requestTimeoutMs: 10000,
+            approvalTimeoutMs: 300000,
+            maxGrantSeconds: 120,
+          },
+        },
+      });
+      const defaults = MCPOptionsSchema.safeParse({
+        type: 'streamable-http',
+        url: 'https://mcp-server.com/http',
+        oauth: { client_id: 'app-id' },
+      });
+      const invalid = MCPOptionsSchema.safeParse({
+        type: 'streamable-http',
+        url: 'https://mcp-server.com/http',
+        oauth: { ciba: { enabled: true, pollIntervalMs: 100 } },
+      });
+
+      expect(enabled.success).toBe(true);
+      expect(enabled.success && enabled.data.oauth?.ciba).toEqual({
+        enabled: true,
+        pollIntervalMs: 5000,
+        requestTimeoutMs: 10000,
+        approvalTimeoutMs: 300000,
+        maxGrantSeconds: 120,
+      });
+      expect(defaults.success && defaults.data.oauth?.ciba).toBeUndefined();
+      expect(invalid.success).toBe(false);
+    });
+
     it('should accept forward_audience_on_refresh = false (Cognito opt-out)', () => {
       const result = MCPOptionsSchema.safeParse({
         type: 'streamable-http',

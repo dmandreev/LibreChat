@@ -629,6 +629,13 @@ export function processMCPEnv(params: {
       | string[]
       | null
       | { mode?: 'off' | 'auto' | 'required'; alg?: 'ES256' }
+      | {
+          enabled?: boolean;
+          pollIntervalMs?: number;
+          requestTimeoutMs?: number;
+          approvalTimeoutMs?: number;
+          maxGrantSeconds?: number;
+        }
       | undefined
     > = {};
     for (const [key, originalValue] of Object.entries(newObj.oauth)) {
