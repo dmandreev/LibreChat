@@ -25,6 +25,7 @@ import type {
   UpstreamTokenProvider,
   UpstreamTokenProviderResolver,
 } from '~/mcp/oauth/obo';
+import type { CibaOperationView } from '~/mcp/oauth/ciba/types';
 import type { AuthIdentityContext } from '~/utils/identity';
 import type { DpopSessionStore } from '~/mcp/oauth/dpop';
 import type { GraphTokenResolver } from '~/utils/graph';
@@ -340,6 +341,10 @@ export interface RequestScopedMCPConnectionStore {
 
 export interface OAuthStartOptions {
   expiresAt?: number;
+  /** Exact operation presented instead of a generic OAuth sign-in when CIBA is enabled. */
+  cibaOperation?: CibaOperationView;
+  /** Cancels the durable operation without executing it. */
+  onCancel?: () => Promise<void>;
   /** Call after the prompt URL is durable, before awaiting authorization completion. */
   onPublished?: () => void;
 }

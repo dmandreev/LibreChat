@@ -295,6 +295,7 @@ export class CibaService {
     const payload = await this.payload(operation);
     return {
       id: operation.id,
+      serverName: operation.serverName,
       state: operation.state,
       operationId: operation.operationId,
       tool: operation.tool,

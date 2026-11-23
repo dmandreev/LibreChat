@@ -117,6 +117,7 @@ export * from './types/dead';
 export * from './approval';
 export * from './types/channels';
 export * from './types/responseReview';
+export * from './types/ciba';
 export * from './types/channelIdentity';
 export * from './channelLink';
 export * from './types/channelFeedback';

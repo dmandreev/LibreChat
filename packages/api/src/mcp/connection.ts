@@ -47,6 +47,12 @@ import {
   captureMCPRequestScope,
 } from './signal';
 import {
+  CibaError,
+  IssuerdStepUpRequiredError,
+  issuerdCibaEndpoint,
+  parseStepUpChallenge,
+} from './oauth/ciba';
+import {
   createMCPAppSSEEventGuard,
   getMCPAppOperationLimits,
   guardMCPAppSSEEvents,
@@ -1138,6 +1144,7 @@ export class MCPConnection extends EventEmitter {
   private transportCredentialSetId: string | null = null;
   private oauthTokens?: MCPOAuthTokens | null;
   private dpopSession?: DpopSession;
+  private stepUpPending = false;
   private requestHeaders?: Record<string, string> | null;
   private readonly resolveRequestHeaders?: t.MCPRequestHeaderResolver;
   private readonly requestAuthorizationController?: AbortController;
@@ -1323,6 +1330,9 @@ export class MCPConnection extends EventEmitter {
    * keep winning on the retry.
    */
   setAuthorizationHeader(accessToken: string): void {
+    if (this.oauthTokens) {
+      this.oauthTokens = { ...this.oauthTokens, access_token: accessToken };
+    }
     this.requestHeaders = {
       ...(this.requestHeaders ?? {}),
       authorization: this.getAuthorizationHeader(accessToken),
@@ -1564,6 +1574,29 @@ export class MCPConnection extends EventEmitter {
           currentUrlString,
           currentInit as unknown as RequestInit,
         )) as unknown as UndiciResponse;
+        if (
+          dpopSession &&
+          this.options.oauth?.ciba?.enabled &&
+          (response.status === 401 || response.status === 409) &&
+          mediaTypeEssence(response.headers.get('content-type') ?? '') === 'application/json'
+        ) {
+          const body = (await response
+            .clone()
+            .json()
+            .catch(() => undefined)) as { error?: unknown } | undefined;
+          const challenge = parseStepUpChallenge(body, {
+            cibaEndpoint: issuerdCibaEndpoint(this.options.oauth),
+            resource: this.url!,
+          });
+          if (challenge) {
+            this.stepUpPending = true;
+            await response.body?.cancel().catch(() => undefined);
+            throw new IssuerdStepUpRequiredError(challenge);
+          }
+          if (body?.error === 'precondition_failed') {
+            throw new CibaError('unknown');
+          }
+        }
         if (
           (rejectDirectBearerAuthentication || (reportRejection && reauthorize)) &&
           (response.status === 401 || response.status === 403)
@@ -1994,6 +2027,7 @@ export class MCPConnection extends EventEmitter {
           });
 
           transport.onclose = () => {
+            if (this.stepUpPending) return;
             logger.info(`${this.getLogPrefix()} SSE transport closed`);
             this.emit('connectionChange', 'disconnected');
           };
@@ -2037,6 +2071,7 @@ export class MCPConnection extends EventEmitter {
           });
 
           transport.onclose = () => {
+            if (this.stepUpPending) return;
             logger.info(`${this.getLogPrefix()} Streamable-http transport closed`);
             this.emit('connectionChange', 'disconnected');
           };
@@ -2643,6 +2678,13 @@ export class MCPConnection extends EventEmitter {
     this.transportCredentialSetId = transportCredentialSetId;
 
     transport.onerror = (error) => {
+      if (
+        this.stepUpPending ||
+        error instanceof IssuerdStepUpRequiredError ||
+        error instanceof CibaError
+      ) {
+        return;
+      }
       if (this.resolveRequestHeaders && isOwnedAbortError(error, getMCPDispatchSignal())) {
         logger.debug(`${this.getLogPrefix()} Request cancelled before dispatch`);
         return;
@@ -3309,6 +3351,18 @@ export class MCPConnection extends EventEmitter {
     return this.transport
       ? this.transportCredentialSetId
       : (this.oauthTokens?.credential_set_id ?? null);
+  }
+
+  public getDpopSession(): DpopSession | undefined {
+    return this.dpopSession;
+  }
+
+  public getOAuthAccessToken(): string | undefined {
+    return this.oauthTokens?.access_token;
+  }
+
+  public setStepUpPending(pending: boolean): void {
+    this.stepUpPending = pending;
   }
 
   public setDpopSession(session?: DpopSession): void {

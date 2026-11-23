@@ -635,6 +635,8 @@ export function processMCPEnv(params: {
           requestTimeoutMs?: number;
           approvalTimeoutMs?: number;
           maxGrantSeconds?: number;
+          endpoint?: string;
+          return_to?: string;
         }
       | undefined
     > = {};

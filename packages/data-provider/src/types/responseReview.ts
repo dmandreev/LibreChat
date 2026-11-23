@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import type { CibaApprovalView } from './ciba';
 import type { Agents } from './agents';
 
 export const responseReviewDecisionSchema = z
@@ -48,6 +49,7 @@ export interface ResponseReviewView {
     toolName: string;
     authURL: string;
     expiresAt: number;
+    ciba?: CibaApprovalView;
   }>;
   pendingAction?: Pick<Agents.PendingAction, 'actionId' | 'payload' | 'expiresAt'>;
   pendingDecision?: { intentId: string; decision: ResponseReviewDecision };

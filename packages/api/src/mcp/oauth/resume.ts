@@ -119,6 +119,18 @@ export function projectPendingMCPOAuthPrompts(
         continue;
       }
     }
+    const stored = getRecord(delta.ciba);
+    let ciba: Agents.CibaApprovalView | undefined;
+    if (stored) {
+      if (typeof stored.expiresAt !== 'string' && typeof stored.expiresAt !== 'number') {
+        continue;
+      }
+      const expiry = new Date(stored.expiresAt).getTime();
+      if (!Number.isSafeInteger(expiry) || expiry <= 0) {
+        continue;
+      }
+      ciba = { ...stored, expiresAt: expiry } as Agents.CibaApprovalView;
+    }
     prompts.set(stepId, {
       stepId,
       runId: runStep.runId,
@@ -127,6 +139,7 @@ export function projectPendingMCPOAuthPrompts(
       toolName,
       authURL,
       expiresAt,
+      ...(ciba && { ciba }),
     });
   }
 

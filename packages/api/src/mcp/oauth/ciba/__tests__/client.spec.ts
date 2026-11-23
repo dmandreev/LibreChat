@@ -87,6 +87,22 @@ describe('CIBA client boundaries', () => {
     expect(String(init?.body)).not.toContain('client_id=');
   });
 
+  it('supports provider-specific form authentication only for initiation', async () => {
+    const fetchFn = jest.fn(
+      async (_url: string | URL, _init?: RequestInit) =>
+        new Response(JSON.stringify({ auth_req_id: 'request', expires_in: 300 }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+    );
+    const client = new CibaClient({ clientId: 'client', clientSecret: 'secret', fetchFn });
+    await client.start({ ...startInput, startAuthMethod: 'client_secret_post' });
+    const [, init] = fetchFn.mock.calls[0];
+    expect(new Headers(init?.headers).has('authorization')).toBe(false);
+    expect(String(init?.body)).toContain('client_id=client');
+    expect(String(init?.body)).toContain('client_secret=secret');
+  });
+
   it('does not accept a Bearer token when DPoP is required', async () => {
     const session = await DpopSession.create();
     const fetchFn = jest.fn(

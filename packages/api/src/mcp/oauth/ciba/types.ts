@@ -26,6 +26,7 @@ export interface CibaStartInput {
   bindingMessage: string;
   resource: string;
   parameters?: Record<string, string>;
+  startAuthMethod?: CibaClientConfig['tokenEndpointAuthMethod'];
 }
 
 export interface CibaStartResult {
@@ -62,6 +63,7 @@ export interface CibaPollInput {
 
 export interface CibaOperationView {
   id: string;
+  serverName: string;
   state: CibaOperationState;
   operationId: string;
   tool: string;

@@ -131,6 +131,7 @@ export function createResponseReview(deps: ResponseReviewDependencies) {
         toolName: prompt.toolName,
         authURL: prompt.authURL,
         expiresAt: prompt.expiresAt,
+        ...(prompt.ciba && { ciba: prompt.ciba }),
       });
     }
     return view;

@@ -153,6 +153,16 @@ const OAuthOptionsBaseSchema = z.object({
       requestTimeoutMs: z.number().int().min(100).max(60000).optional(),
       approvalTimeoutMs: z.number().int().min(1000).max(300000).optional(),
       maxGrantSeconds: z.number().int().min(1).max(300).optional(),
+      endpoint: z
+        .string()
+        .transform((value) => extractEnvVariable(value))
+        .pipe(z.string().url())
+        .optional(),
+      return_to: z
+        .string()
+        .transform((value) => extractEnvVariable(value))
+        .pipe(z.string().url())
+        .optional(),
     })
     .optional(),
   /** OAuth revocation endpoint (optional - can be auto-discovered) */

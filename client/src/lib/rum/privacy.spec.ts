@@ -288,6 +288,7 @@ it.each([
   '/api/api-keys',
   '/api/mcp/oauth/tokens/flow-123',
   '/api/mcp/server-123/oauth/bind',
+  '/api/mcp/ciba/cancel',
   '/api/mcp/server-123/oauth/callback',
   '/api/mcp/servers',
   '/api/mcp/servers/server-123',

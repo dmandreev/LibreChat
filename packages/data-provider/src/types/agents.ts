@@ -362,6 +362,8 @@ export namespace Agents {
     trigger?: TMessageTrigger;
   }
 
+  export type CibaApprovalView = import('./ciba').CibaApprovalView;
+
   /** Client-safe state for one MCP authorization prompt that remains actionable. */
   export interface PendingMCPOAuthPrompt {
     stepId: string;
@@ -371,6 +373,7 @@ export namespace Agents {
     toolName: string;
     authURL: string;
     expiresAt?: number;
+    ciba?: import('./ciba').CibaApprovalView;
   }
 
   /** State data sent to reconnecting clients */

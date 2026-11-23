@@ -4,6 +4,7 @@ import { apiBaseUrl, dataService } from 'librechat-data-provider';
 import type { ResponseReviewView } from 'librechat-data-provider';
 import { useResponseInteraction } from './Controls';
 import { openInNewTab } from '~/utils/links';
+import CibaApproval from './CibaApproval';
 import useDeadline from './useDeadline';
 import { useLocalize } from '~/hooks';
 
@@ -90,6 +91,7 @@ export default function OAuth({ prompt }: { prompt: ResponseReviewView['oauth'][
     // owner session covers fast callbacks while the tapped flow claims it again.
     void bind();
   };
+  if (prompt.ciba) return <CibaApproval prompt={prompt} />;
   if (expired) return <p role="status">{localize('com_ui_response_review_oauth_expired')}</p>;
   if (!target) return <p role="alert">{localize('com_ui_response_review_oauth_unavailable')}</p>;
   return (

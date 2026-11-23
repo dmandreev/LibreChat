@@ -47,7 +47,11 @@ export class CibaClient {
       }
       body.set(key, value);
     }
-    const { status, body: response } = await this.post(input.cibaEndpoint, body);
+    const { status, body: response } = await this.post(
+      input.cibaEndpoint,
+      body,
+      input.startAuthMethod,
+    );
     if (status !== 200) {
       throw this.failure(status, response);
     }
@@ -152,12 +156,14 @@ export class CibaClient {
   private async post(
     endpoint: string,
     body: URLSearchParams,
+    override?: CibaClientConfig['tokenEndpointAuthMethod'],
   ): Promise<{ status: number; body: Record<string, unknown> }> {
     const headers: Record<string, string> = {
       Accept: 'application/json',
       'Content-Type': 'application/x-www-form-urlencoded',
     };
     const method =
+      override ??
       this.config.tokenEndpointAuthMethod ??
       (this.config.clientSecret ? 'client_secret_basic' : 'none');
     if (method === 'client_secret_basic') {

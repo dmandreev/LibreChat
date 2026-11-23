@@ -885,6 +885,27 @@ router.post('/oauth/cancel/:serverName', requireJwtAuth, async (req, res) => {
   }
 });
 
+router.post('/ciba/cancel', requireJwtAuth, checkMCPUsePermissions, async (req, res) => {
+  const { serverName, operationId } = req.body ?? {};
+  if (typeof serverName !== 'string' || typeof operationId !== 'string' || !operationId) {
+    return res.status(400).json({ error: 'invalid_ciba_operation' });
+  }
+  if (!req.user?.id) {
+    return res.status(401).json({ error: 'User not authenticated' });
+  }
+  try {
+    const result = await getMCPManager().cancelCibaOperation({
+      serverName,
+      user: req.user,
+      operationId,
+    });
+    res.json({ success: true, status: result.status });
+  } catch (error) {
+    logger.error('[MCP CIBA] Failed to cancel operation', getSafeErrorMetadata(error));
+    res.status(500).json({ error: 'ciba_cancel_failed' });
+  }
+});
+
 function createMCPStatusRuntimeContext(user, mcpConfig, serverNames) {
   const customUserVarServers = serverNames.filter((serverName) => {
     const customUserVars = mcpConfig[serverName]?.customUserVars;

@@ -2,6 +2,7 @@ import { Constants, Time } from 'librechat-data-provider';
 import { GraphEvents, StepTypes } from '@librechat/agents';
 import type { ServerResponse } from 'node:http';
 import type { GenerationJobManagerClass } from '~/stream/GenerationJobManager';
+import type { CibaOperationView } from './ciba/types';
 import type { OAuthStartHandler } from '../types';
 import type * as t from '~/types';
 import { buildOAuthToolCallName, splitMCPToolKey } from '~/mcp/utils';
@@ -73,6 +74,7 @@ class OAuthPromptPublicationError extends Error {
 
 export type OAuthPromptOptions = {
   expiresAt?: number;
+  cibaOperation?: CibaOperationView;
 };
 
 export type OAuthToolCall = {
@@ -258,6 +260,7 @@ export function buildMCPAuthRunStepDeltaEvent({
         tool_calls: [{ ...toolCall, args: '' }],
         auth: authURL,
         expires_at: getOAuthPromptExpiresAt(options),
+        ...(options?.cibaOperation && { ciba: options.cibaOperation }),
       },
     },
   };

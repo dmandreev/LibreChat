@@ -691,6 +691,13 @@ export const bindActionOAuth = (actionId: string): Promise<{ success: boolean }>
   return request.post(endpoints.actionOAuthBind(actionId));
 };
 
+export const cancelMcpCiba = (payload: {
+  serverName: string;
+  operationId: string;
+}): Promise<{ success: boolean; status: string }> => {
+  return request.post(endpoints.cancelMcpCiba(), payload);
+};
+
 export const getMCPConnectionStatus = (): Promise<q.MCPConnectionStatusResponse> => {
   return request.get(endpoints.mcpConnectionStatus());
 };

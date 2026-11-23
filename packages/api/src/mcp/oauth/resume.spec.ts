@@ -137,4 +137,33 @@ describe('projectPendingMCPOAuthPrompts', () => {
       }),
     ]);
   });
+
+  test('normalizes a restored CIBA approval and rejects corrupt operation metadata', () => {
+    const step = runStep('step-ciba', 0, 'issuerd');
+    const delta = authDelta('step-ciba', 'issuerd', 'https://idp.example.test/approval');
+    const details = (delta.data as { delta: Record<string, unknown> }).delta;
+    details.ciba = {
+      id: 'internal-operation',
+      serverName: 'issuerd',
+      state: 'requires_approval',
+      operationId: 'provider-operation',
+      tool: 'users_delete',
+      subject: 'subject',
+      bindingMessage: 'Delete the synthetic target',
+      arguments: { id: 'target', confirmation: 'DELETE' },
+      approvalUrl: 'https://idp.example.test/approval',
+      expiresAt: new Date(NOW + 300000).toISOString(),
+    };
+    expect(projectPendingMCPOAuthPrompts([delta], [step], NOW)).toEqual([
+      expect.objectContaining({
+        ciba: expect.objectContaining({ expiresAt: NOW + 300000 }),
+      }),
+    ]);
+
+    details.ciba = {
+      ...(details.ciba as Record<string, unknown>),
+      expiresAt: 'not-a-date',
+    };
+    expect(projectPendingMCPOAuthPrompts([delta], [step], NOW)).toBeUndefined();
+  });
 });
