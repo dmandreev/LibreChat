@@ -229,6 +229,11 @@ it.each(['request', 'response'])(
       'signature',
       'X-Signature',
       'signature-input',
+      'dpop',
+      'DPoP',
+      'dpop-nonce',
+      'DPoP-Nonce',
+      'dpop_nonce',
     ];
     for (const header of headers) {
       for (const value of [secret, [secret]]) {

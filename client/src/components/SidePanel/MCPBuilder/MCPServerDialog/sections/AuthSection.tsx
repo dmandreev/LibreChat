@@ -56,6 +56,10 @@ export default function AuthSection({ isEditMode, serverName }: AuthSectionProps
     name: 'auth.oauth_token_exchange_method',
   });
 
+  const dpopMode = useWatch<MCPServerFormData, 'auth.oauth_dpop_mode'>({
+    name: 'auth.oauth_dpop_mode',
+  });
+
   const redirectUri = serverName
     ? `${window.location.origin}/api/mcp/${serverName}/oauth/callback`
     : '';
@@ -321,6 +325,31 @@ export default function AuthSection({ isEditMode, serverName }: AuthSectionProps
                 wrap
                 aria-labelledby="oauth-token-exchange-method-label"
               />
+            </fieldset>
+
+            <fieldset className="space-y-1.5">
+              <legend>
+                <Label id="oauth-dpop-mode-label" className="text-sm font-medium">
+                  {localize('com_ui_dpop_mode')}
+                </Label>
+              </legend>
+              <Radio
+                options={[
+                  { value: 'off', label: localize('com_ui_off') },
+                  { value: 'auto', label: localize('com_ui_auto') },
+                  { value: 'required', label: localize('com_ui_dpop_required') },
+                ]}
+                value={dpopMode ?? 'off'}
+                onChange={(value) =>
+                  setValue('auth.oauth_dpop_mode', value as 'off' | 'auto' | 'required', {
+                    shouldDirty: true,
+                  })
+                }
+                fullWidth
+                wrap
+                aria-labelledby="oauth-dpop-mode-label"
+              />
+              <p className="text-text-secondary text-xs">{localize('com_ui_dpop_hint')}</p>
             </fieldset>
 
             {/* Redirect URI */}

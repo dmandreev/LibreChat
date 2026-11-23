@@ -185,6 +185,7 @@ describe('MCPConnectionFactory', () => {
       connect: jest.fn(),
       isConnected: jest.fn(),
       setOAuthTokens: jest.fn(),
+      setDpopSession: jest.fn(),
       getOAuthCredentialSetId: jest.fn().mockReturnValue('rejected-generation'),
       setAuthorizationHeader: jest.fn(),
       stopReconnecting: jest.fn(),

@@ -20,7 +20,7 @@ type GraphTokenResolvable =
   | number
   | null
   | undefined
-  | Record<string, string | string[] | boolean | number | null | undefined>;
+  | GraphValueRecord;
 
 /**
  * Response from a Graph API token exchange.
@@ -89,6 +89,16 @@ function valueContainsGraphTokenPlaceholder(value: GraphTokenResolvable): boolea
   return Object.values(value).some(valueContainsGraphTokenPlaceholder);
 }
 
+type GraphValue =
+  | string
+  | number
+  | boolean
+  | string[]
+  | null
+  | { [key: string]: GraphValue }
+  | undefined;
+type GraphValueRecord = Record<string, GraphValue>;
+
 /**
  * Checks if MCP options contain the Graph token placeholder in connection fields.
  * @param options - The MCP options object
@@ -98,7 +108,7 @@ export function mcpOptionsContainGraphTokenPlaceholder(options: {
   args?: string[];
   headers?: Record<string, string>;
   env?: Record<string, string>;
-  oauth?: Record<string, string | string[] | boolean | number | null | undefined>;
+  oauth?: GraphValueRecord;
   oauth_headers?: Record<string, string>;
   url?: string;
 }): boolean {
@@ -223,14 +233,14 @@ async function resolveGraphTokensInArray(
 }
 
 async function resolveGraphTokensInOAuth(
-  oauth: Record<string, string | string[] | boolean | number | null | undefined> | undefined,
+  oauth: GraphValueRecord | undefined,
   options: GraphTokenOptions,
-): Promise<Record<string, string | string[] | boolean | number | null | undefined> | undefined> {
+): Promise<GraphValueRecord | undefined> {
   if (!oauth || !valueContainsGraphTokenPlaceholder(oauth)) {
     return oauth;
   }
 
-  const resolved: Record<string, string | string[] | boolean | number | null | undefined> = {};
+  const resolved: GraphValueRecord = {};
   for (const [key, value] of Object.entries(oauth)) {
     if (typeof value === 'string') {
       resolved[key] = await resolveGraphTokenPlaceholder(value, options);
@@ -256,7 +266,7 @@ export async function preProcessGraphTokens<
     args?: string[];
     headers?: Record<string, string>;
     env?: Record<string, string>;
-    oauth?: Record<string, string | string[] | boolean | number | null | undefined>;
+    oauth?: GraphValueRecord;
     oauth_headers?: Record<string, string>;
     url?: string;
   },

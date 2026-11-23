@@ -782,6 +782,32 @@ describe('MCP schemas', () => {
       }
     });
 
+    it('should accept an ES256 DPoP profile without changing the default', () => {
+      const enabled = MCPOptionsSchema.safeParse({
+        type: 'streamable-http',
+        url: 'https://mcp-server.com/http',
+        oauth: { dpop: { mode: 'required', alg: 'ES256' } },
+      });
+      const defaults = MCPOptionsSchema.safeParse({
+        type: 'streamable-http',
+        url: 'https://mcp-server.com/http',
+        oauth: { client_id: 'app-id' },
+      });
+      const invalid = MCPOptionsSchema.safeParse({
+        type: 'streamable-http',
+        url: 'https://mcp-server.com/http',
+        oauth: { dpop: { mode: 'required', alg: 'HS256' } },
+      });
+
+      expect(enabled.success).toBe(true);
+      expect(enabled.success && enabled.data.oauth?.dpop).toEqual({
+        mode: 'required',
+        alg: 'ES256',
+      });
+      expect(defaults.success && defaults.data.oauth?.dpop).toBeUndefined();
+      expect(invalid.success).toBe(false);
+    });
+
     it('should accept forward_audience_on_refresh = false (Cognito opt-out)', () => {
       const result = MCPOptionsSchema.safeParse({
         type: 'streamable-http',

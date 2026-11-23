@@ -8,6 +8,7 @@ interface OAuthFormConfig {
   oauth_token_url?: string;
   oauth_scope?: string;
   oauth_token_exchange_method?: TokenExchangeMethodEnum;
+  oauth_dpop_mode?: 'off' | 'auto' | 'required';
 }
 
 export function getOAuthConfig(
@@ -26,6 +27,10 @@ export function getOAuthConfig(
     ...(auth.oauth_token_exchange_method && {
       token_exchange_method: auth.oauth_token_exchange_method,
     }),
+    ...(auth.oauth_dpop_mode &&
+      auth.oauth_dpop_mode !== 'off' && {
+        dpop: { mode: auth.oauth_dpop_mode },
+      }),
   };
 
   return Object.keys(oauth).length > 0 ? oauth : undefined;

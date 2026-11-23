@@ -26,6 +26,7 @@ import type {
   UpstreamTokenProviderResolver,
 } from '~/mcp/oauth/obo';
 import type { AuthIdentityContext } from '~/utils/identity';
+import type { DpopSessionStore } from '~/mcp/oauth/dpop';
 import type { GraphTokenResolver } from '~/utils/graph';
 import type { FlowStateManager } from '~/flow/manager';
 import type { RequestBody } from '~/types/http';
@@ -274,6 +275,8 @@ export interface UserConnectionContext {
   requestBody?: RequestBody;
   requestScopedConnections?: RequestScopedMCPConnectionStore;
   graphTokenResolver?: GraphTokenResolver;
+  /** Process-local ephemeral DPoP keys shared by OAuth redirects and connection recovery. */
+  dpopSessions?: DpopSessionStore;
   /** Live OpenID session credential source for trusted direct bearer and OBO configurations. */
   upstreamTokenProvider?: UpstreamTokenProvider;
   /** Deferred credential source used only after a server is confirmed to require OBO. */

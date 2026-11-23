@@ -96,6 +96,22 @@ export class DpopSessionStore {
     return this.sessions.delete(identityKey(identity));
   }
 
+  deleteScope(identity: Pick<DpopSessionIdentity, 'userId' | 'serverName' | 'tenantId'>): number {
+    let deleted = 0;
+    for (const key of this.sessions.keys()) {
+      const [tenantId, userId, serverName] = JSON.parse(key) as string[];
+      if (
+        tenantId === (identity.tenantId ?? '') &&
+        userId === identity.userId &&
+        serverName === identity.serverName
+      ) {
+        this.sessions.delete(key);
+        deleted++;
+      }
+    }
+    return deleted;
+  }
+
   clear(): void {
     this.sessions.clear();
   }

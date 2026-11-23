@@ -11,6 +11,8 @@ import type {
 import type { OAuthTokens, OAuthClientInformation } from '@modelcontextprotocol/sdk/shared/auth.js';
 import type { MCPOAuthTokens, ExtendedOAuthTokens, OAuthStoredClientMetadata } from './types';
 import type { FlowLease, FlowStateManager } from '~/flow/manager';
+import type { DpopBinding } from './dpop';
+import { storedDpopBinding, DpopError } from './dpop';
 import { getSafeErrorMetadata } from '~/utils/errors';
 import { isInvalidClientMessage } from '~/mcp/utils';
 import { getSafeOAuthError } from './errors';
@@ -93,6 +95,7 @@ interface GetTokensParams {
       storedServerUrl?: string;
       clientSource?: OAuthStoredClientMetadata['client_source'];
       resource?: string;
+      dpop?: DpopBinding;
     },
     signal?: AbortSignal,
   ) => Promise<MCPOAuthTokens>;
@@ -626,7 +629,12 @@ export class MCPTokenStorage {
          */
         credentialSetId = validTokenCredentialSetId ?? randomUUID();
       }
-      const tokenMetadata = { credential_set_id: credentialSetId };
+      const dpopJkt = (tokens as Partial<MCPOAuthTokens>).dpop_jkt;
+      const tokenMetadata = {
+        credential_set_id: credentialSetId,
+        token_type: tokens.token_type ?? 'Bearer',
+        ...(dpopJkt && { dpop_jkt: dpopJkt }),
+      };
 
       /**
        * Snapshot every record before the first write. Conditional updates below use these
@@ -1705,6 +1713,15 @@ export class MCPTokenStorage {
         throw new MCPTokenStorageUnavailableError(serverName, error);
       }
 
+      let dpop: DpopBinding | undefined;
+      try {
+        dpop = storedDpopBinding(storedClientMetadata as Record<string, unknown>);
+      } catch (error) {
+        if (error instanceof DpopError) {
+          throw new ReauthenticationRequiredError(serverName, 'binding');
+        }
+        throw error;
+      }
       if (
         !clientInfo?.client_id ||
         !storedTokenEndpoint ||
@@ -1736,6 +1753,7 @@ export class MCPTokenStorage {
         storedServerUrl,
         clientSource,
         resource,
+        dpop,
       };
 
       /**
@@ -2065,10 +2083,15 @@ export class MCPTokenStorage {
     });
     this.assertCredentialSetBinding(serverName, credentialSetId, getTokenMetadata(clientInfoData));
 
+    const accessMetadata = getTokenMetadata(accessTokenData);
     const tokens: MCPOAuthTokens = {
       access_token: decryptedAccessToken,
-      token_type: 'Bearer',
+      token_type:
+        typeof accessMetadata.token_type === 'string' ? accessMetadata.token_type : 'Bearer',
       credential_set_id: credentialSetId,
+      ...(typeof accessMetadata.dpop_jkt === 'string' && {
+        dpop_jkt: accessMetadata.dpop_jkt,
+      }),
       obtained_at: accessTokenData.createdAt.getTime(),
       expires_at: accessTokenData.expiresAt?.getTime(),
     };

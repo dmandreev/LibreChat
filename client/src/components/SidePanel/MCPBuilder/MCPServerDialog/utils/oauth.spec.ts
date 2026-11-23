@@ -34,4 +34,11 @@ describe('getOAuthConfig', () => {
       }),
     ).toBeUndefined();
   });
+
+  it('serializes DPoP only when it is enabled', () => {
+    expect(getOAuthConfig({ auth_type: 'oauth', oauth_dpop_mode: 'required' })).toEqual({
+      dpop: { mode: 'required' },
+    });
+    expect(getOAuthConfig({ auth_type: 'oauth', oauth_dpop_mode: 'off' })).toBeUndefined();
+  });
 });

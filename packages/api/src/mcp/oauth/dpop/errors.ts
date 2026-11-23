@@ -3,6 +3,7 @@ export type DpopErrorCode =
   | 'invalid_key'
   | 'invalid_url'
   | 'nonce_retry_unavailable'
+  | 'session_lost'
   | 'token_type_mismatch'
   | 'unsupported_algorithm';
 

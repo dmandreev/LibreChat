@@ -1,5 +1,6 @@
 import type { OAuthTokens } from '@modelcontextprotocol/sdk/shared/auth.js';
 import type { FlowMetadata } from '~/flow/types';
+import type { DpopBinding } from './dpop/types';
 
 export interface OAuthMetadata {
   /** OAuth authorization endpoint */
@@ -24,6 +25,8 @@ export interface OAuthMetadata {
   revocation_endpoint?: string;
   /** Revocation endpoint auth methods supported */
   revocation_endpoint_auth_methods_supported?: string[];
+  /** DPoP signing algorithms accepted by the authorization server */
+  dpop_signing_alg_values_supported?: string[];
 }
 
 /** How the OAuth client credentials associated with stored tokens were obtained. */
@@ -40,6 +43,10 @@ export interface OAuthStoredClientMetadata extends OAuthMetadata {
   client_source: OAuthClientSource;
   /** Canonical OAuth resource indicator used when the authorization code was exchanged. */
   resource?: string;
+  /** DPoP profile and public key thumbprint captured at authorization. */
+  dpop_mode?: 'off' | 'auto' | 'required';
+  dpop_alg?: 'ES256';
+  dpop_jkt?: string;
 }
 
 export interface OAuthProtectedResourceMetadata {
@@ -49,6 +56,8 @@ export interface OAuthProtectedResourceMetadata {
   authorization_servers?: string[];
   /** Scopes supported by the resource */
   scopes_supported?: string[];
+  /** Whether this resource rejects Bearer access tokens */
+  dpop_bound_access_tokens_required?: boolean;
 }
 
 export interface OAuthClientInformation {
@@ -85,6 +94,8 @@ export interface MCPOAuthFlowMetadata extends FlowMetadata {
   clientSource?: OAuthClientSource;
   metadata?: OAuthMetadata;
   resourceMetadata?: OAuthProtectedResourceMetadata;
+  /** Public DPoP binding; private key material remains in the injected session store. */
+  dpop?: DpopBinding;
   authorizationUrl?: string;
   /**
    * Custom headers for OAuth token exchange, persisted at flow initiation for the callback. An
@@ -114,6 +125,8 @@ export interface MCPOAuthFlowMetadata extends FlowMetadata {
 export interface MCPOAuthTokens extends OAuthTokens {
   /** Internal identifier for the persisted credential set; never sent to the OAuth provider. */
   credential_set_id?: string;
+  /** Public DPoP key thumbprint bound to this credential; never a private key. */
+  dpop_jkt?: string;
   /** When the tokens were obtained */
   obtained_at: number;
   /** Calculated expiry time */

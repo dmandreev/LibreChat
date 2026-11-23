@@ -622,7 +622,15 @@ export function processMCPEnv(params: {
 
   // Process OAuth configuration if it exists (for all transport types)
   if ('oauth' in newObj && newObj.oauth) {
-    const processedOAuth: Record<string, boolean | string | string[] | undefined> = {};
+    const processedOAuth: Record<
+      string,
+      | boolean
+      | string
+      | string[]
+      | null
+      | { mode?: 'off' | 'auto' | 'required'; alg?: 'ES256' }
+      | undefined
+    > = {};
     for (const [key, originalValue] of Object.entries(newObj.oauth)) {
       // Only process string values for environment variables
       // token_exchange_method is an enum and shouldn't be processed

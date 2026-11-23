@@ -27,6 +27,7 @@ import type { TMCPAppOperationLimits } from 'librechat-data-provider';
 import type { MCPClientCapabilityProfile } from './capabilities';
 import type { MCPRequestScopeRunner } from './signal';
 import type { MCPOAuthTokens } from './oauth/types';
+import type { DpopSession } from './oauth/dpop';
 import type * as t from './types';
 import {
   extractSSEErrorMessage,
@@ -55,6 +56,7 @@ import { createSSRFSafeUndiciConnect, isSSRFTarget, resolveHostnameSSRF } from '
 import { projectMCPAppRuntimeTarget, type MCPAppRuntimeTarget } from './apps/binding';
 import { assertToolApprovalTransportEpoch } from '~/tools/approval';
 import { reserveMCPToolsChangedRevision } from './toolsChanged';
+import { createDpopFetch, DpopError } from './oauth/dpop';
 import { runOutsideTracing } from '~/utils/tracing';
 import { MCPRequestQuiescedError } from './request';
 import { isOwnedAbortError } from '~/utils/errors';
@@ -577,6 +579,7 @@ const CROSS_ORIGIN_FORBIDDEN_HEADERS = new Set([
   'proxy-authorization',
   'cookie',
   'mcp-session-id',
+  'dpop',
 ]);
 
 /**
@@ -1080,6 +1083,7 @@ interface MCPConnectionParams {
   serverConfig: t.MCPOptions;
   userId?: string;
   oauthTokens?: MCPOAuthTokens | null;
+  dpopSession?: DpopSession;
   useSSRFProtection?: boolean;
   allowedAddresses?: string[] | null;
   ephemeralConnection?: boolean;
@@ -1133,6 +1137,7 @@ export class MCPConnection extends EventEmitter {
   private lastConnectionCheckCredentialSetId?: string | null;
   private transportCredentialSetId: string | null = null;
   private oauthTokens?: MCPOAuthTokens | null;
+  private dpopSession?: DpopSession;
   private requestHeaders?: Record<string, string> | null;
   private readonly resolveRequestHeaders?: t.MCPRequestHeaderResolver;
   private readonly requestAuthorizationController?: AbortController;
@@ -1283,8 +1288,35 @@ export class MCPConnection extends EventEmitter {
     return this.requestHeaders;
   }
 
+  private getAuthorizationHeader(accessToken: string): string {
+    const scheme = this.oauthTokens?.token_type?.toLowerCase() === 'dpop' ? 'DPoP' : 'Bearer';
+    return `${scheme} ${accessToken}`;
+  }
+
+  private createResourceFetch(): FetchLike {
+    const session = this.dpopSession;
+    if (!session) {
+      return undiciFetch as unknown as FetchLike;
+    }
+    return createDpopFetch({
+      session,
+      nonceSlot: 'resource',
+      fetchFn: undiciFetch as unknown as FetchLike,
+      accessToken: () => {
+        const token = this.oauthTokens?.access_token;
+        if (!token) {
+          throw new DpopError(
+            'session_lost',
+            'The DPoP access token is unavailable; interactive reauthentication is required',
+          );
+        }
+        return token;
+      },
+    });
+  }
+
   /**
-   * Replaces only the runtime bearer, leaving the rest of the per-request headers
+   * Replaces only the runtime access token, leaving the rest of the per-request headers
    * a tool call installed intact. Runtime headers outrank the ones baked into the
    * transport (see `buildFetchInit`), so a credential refreshed mid-connection has
    * to land here as well or the stale `authorization` from the last tool call would
@@ -1293,7 +1325,7 @@ export class MCPConnection extends EventEmitter {
   setAuthorizationHeader(accessToken: string): void {
     this.requestHeaders = {
       ...(this.requestHeaders ?? {}),
-      authorization: `Bearer ${accessToken}`,
+      authorization: this.getAuthorizationHeader(accessToken),
     };
   }
 
@@ -1328,6 +1360,7 @@ export class MCPConnection extends EventEmitter {
     if (params.oauthTokens) {
       this.oauthTokens = params.oauthTokens;
     }
+    this.setDpopSession(params.dpopSession);
     const capabilities: ClientCapabilities =
       this.capabilityProfile === MCP_APPS_CAPABILITY_PROFILE
         ? { extensions: { [MCP_UI_EXTENSION_ID]: { mimeTypes: [RESOURCE_MIME_TYPE] } } }
@@ -1350,8 +1383,8 @@ export class MCPConnection extends EventEmitter {
   }
 
   /**
-   * Factory function to create fetch functions without capturing the entire `this` context.
-   * This helps prevent memory leaks by only passing necessary dependencies.
+   * Factory function to create fetch functions with only the dependencies they need.
+   * DPoP token resolution still reads the connection's current credential on every request.
    *
    * When `sseBodyTimeout` is provided, a second Agent is created with a much longer
    * body timeout for GET requests (the Streamable HTTP SSE stream). POST requests
@@ -1371,6 +1404,8 @@ export class MCPConnection extends EventEmitter {
     /** Capture only the fields needed by the fetch closure; see factory note above. */
     const agents = this.agents;
     const logPrefix = this.getLogPrefix();
+    const resourceFetch = this.createResourceFetch();
+    const dpopSession = this.dpopSession;
     const rejectDirectBearerAuthentication = this.directBearerRecoveryEnabled;
     const authorizeHeaders = this.resolveRequestHeaders
       ? this.authorizeRequestHeaders.bind(this)
@@ -1525,7 +1560,10 @@ export class MCPConnection extends EventEmitter {
         }
         // No await may separate this cutoff from network admission.
         if (reauthorize) assertDispatch?.(admissionSignal);
-        const response = await undiciFetch(currentUrlString, currentInit);
+        const response = (await resourceFetch(
+          currentUrlString,
+          currentInit as unknown as RequestInit,
+        )) as unknown as UndiciResponse;
         if (
           (rejectDirectBearerAuthentication || (reportRejection && reauthorize)) &&
           (response.status === 401 || response.status === 403)
@@ -1565,6 +1603,12 @@ export class MCPConnection extends EventEmitter {
 
         const targetUrl = new URL(location, currentUrlString);
         const isCrossOriginRedirect = targetUrl.origin !== originalOrigin;
+        if (dpopSession && isCrossOriginRedirect) {
+          logger.warn('[MCP] Blocked cross-origin redirect for a DPoP credential');
+          return guardStreamableHTTPResponses
+            ? guardMCPStreamableHTTPResponse(response, responseContext)
+            : response;
+        }
 
         /**
          * Keep the standalone check for immediate literal/current-DNS blocks.
@@ -1798,7 +1842,7 @@ export class MCPConnection extends EventEmitter {
           /** Add OAuth token to headers if available */
           const headers = { ...options.headers };
           if (this.oauthTokens?.access_token) {
-            headers['Authorization'] = `Bearer ${this.oauthTokens.access_token}`;
+            headers['Authorization'] = this.getAuthorizationHeader(this.oauthTokens.access_token);
           }
 
           /**
@@ -1896,7 +1940,19 @@ export class MCPConnection extends EventEmitter {
                     headers: fetchHeaders,
                   };
                   if (this.resolveRequestHeaders) this.assertRequestDispatch(admissionSignal);
-                  const response = await undiciFetch(urlString, requestInit);
+                  if (
+                    this.dpopSession &&
+                    new URL(urlString).origin !== new URL(options.url).origin
+                  ) {
+                    throw new DpopError(
+                      'invalid_url',
+                      'DPoP credentials cannot follow a cross-origin SSE redirect',
+                    );
+                  }
+                  const response = (await this.createResourceFetch()(
+                    urlString,
+                    requestInit as unknown as RequestInit,
+                  )) as unknown as UndiciResponse;
                   if (
                     this.resolveRequestHeaders?.recordFailure &&
                     (response.status === 401 || response.status === 403)
@@ -1958,7 +2014,7 @@ export class MCPConnection extends EventEmitter {
           /** Add OAuth token to headers if available */
           const headers = { ...options.headers };
           if (this.oauthTokens?.access_token) {
-            headers['Authorization'] = `Bearer ${this.oauthTokens.access_token}`;
+            headers['Authorization'] = this.getAuthorizationHeader(this.oauthTokens.access_token);
           }
 
           const httpConfiguredSecretHeaderKeys: ReadonlySet<string> = new Set(
@@ -3255,7 +3311,23 @@ export class MCPConnection extends EventEmitter {
       : (this.oauthTokens?.credential_set_id ?? null);
   }
 
+  public setDpopSession(session?: DpopSession): void {
+    this.dpopSession = session;
+    if (this.oauthTokens?.token_type?.toLowerCase() === 'dpop' && !session) {
+      throw new DpopError(
+        'session_lost',
+        'The DPoP key for this connection is unavailable; interactive reauthentication is required',
+      );
+    }
+  }
+
   public setOAuthTokens(tokens: MCPOAuthTokens): void {
+    if (tokens.token_type?.toLowerCase() === 'dpop' && !this.dpopSession) {
+      throw new DpopError(
+        'session_lost',
+        'The DPoP key for this connection is unavailable; interactive reauthentication is required',
+      );
+    }
     this.oauthTokens = tokens;
   }
 

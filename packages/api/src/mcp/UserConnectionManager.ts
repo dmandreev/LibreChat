@@ -1,4 +1,4 @@
-import { logger } from '@librechat/data-schemas';
+import { logger, getTenantId } from '@librechat/data-schemas';
 import { ErrorCode, McpError } from '@modelcontextprotocol/sdk/types.js';
 import type { MCPClientCapabilityProfile } from './capabilities';
 import type * as t from './types';
@@ -45,6 +45,7 @@ import { processMCPEnv, isPluginSourced } from '~/utils/env';
 import { OAuthLifecycleRelay } from '~/mcp/oauth/pending';
 import { preProcessGraphTokens } from '~/utils/graph';
 import { detectOAuthRequirement } from '~/mcp/oauth';
+import { DpopSessionStore } from '~/mcp/oauth/dpop';
 import { awaitOboOperation } from '~/mcp/oauth/obo';
 import { isMCPDomainAllowed } from '~/auth/domain';
 import { getMCPRequestSignal } from './request';
@@ -142,6 +143,7 @@ function isUserConnectionKeyForUser(key: string, userId: string): boolean {
 export abstract class UserConnectionManager {
   // Connections shared by all users.
   public appConnections: ConnectionsRepository | null = null;
+  public readonly dpopSessions: DpopSessionStore = new DpopSessionStore();
   // Connections per userId -> serverName/capability profile -> connection
   protected userConnections: Map<string, Map<string, MCPConnection>> = new Map();
   /** Last activity timestamp for users (not per server) */
@@ -1044,6 +1046,7 @@ export abstract class UserConnectionManager {
           customUserVars: customUserVars,
           flowManager: flowManager,
           tokenMethods: tokenMethods,
+          dpopSessions: this.dpopSessions,
           signal: signal,
           oauthStart: oauthStart,
           oauthEnd: oauthEnd,
@@ -1582,6 +1585,9 @@ export abstract class UserConnectionManager {
     serverName: string,
     { preservedCreation, reason = 'mutation', capabilityProfile }: ConnectionTeardownOptions = {},
   ): Promise<void> {
+    if (reason === 'mutation') {
+      this.dpopSessions.deleteScope({ userId, serverName, tenantId: getTenantId() });
+    }
     if (capabilityProfile == null) {
       await Promise.all(
         MCP_CAPABILITY_PROFILES.map((profile) =>

@@ -509,6 +509,7 @@ router.get('/:serverName/oauth/callback', async (req, res) => {
           },
         });
       };
+      const dpopSessions = getMCPManager()?.dpopSessions;
       const tokens = await MCPOAuthHandler.completeOAuthFlow(
         flowId,
         code,
@@ -549,6 +550,7 @@ router.get('/:serverName/oauth/callback', async (req, res) => {
                       flowState.resourceMetadata,
                       flowState.serverUrl,
                       flowState.clientSource,
+                      flowState.dpop,
                     ),
                     onStoreCommitted,
                   })) ?? candidateTokens,
@@ -590,6 +592,7 @@ router.get('/:serverName/oauth/callback', async (req, res) => {
         },
         rollbackStoredTokens,
         { createdAt: currentFlowState.createdAt, state },
+        ...(dpopSessions ? [dpopSessions] : []),
       );
       logger.info('[MCP OAuth] OAuth flow completed, tokens received in callback route');
 

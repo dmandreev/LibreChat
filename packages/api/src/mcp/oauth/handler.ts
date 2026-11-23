@@ -24,8 +24,18 @@ import type {
   MCPOAuthTokens,
   OAuthMetadata,
 } from './types';
+import type { DpopBinding, DpopSession, DpopSessionStore } from './dpop';
 import type { FlowStateManager } from '~/flow/manager';
 import type { FlowState } from '~/flow/types';
+import {
+  assertDpopBindingMatchesConfig,
+  assertDpopTokenType,
+  createDpopBinding,
+  createDpopFetch,
+  requireDpopSession,
+  storedDpopBinding,
+  DpopError,
+} from './dpop';
 import {
   resolveTokenEndpointAuthMethod,
   getForcedTokenEndpointAuthMethod,
@@ -84,8 +94,12 @@ export class MCPOAuthHandler {
     allowedDomains?: string[] | null,
     allowedAddresses?: string[] | null,
     signal?: AbortSignal,
+    dpopSession?: DpopSession,
   ): FetchLike {
     const hardenedFetch = createHardenedOAuthFetch({ allowedDomains, allowedAddresses });
+    const tokenFetch = dpopSession
+      ? createDpopFetch({ session: dpopSession, nonceSlot: 'token', fetchFn: hardenedFetch })
+      : hardenedFetch;
 
     return async (url: string | URL, init?: RequestInit): Promise<Response> => {
       const newHeaders = new Headers(init?.headers ?? {});
@@ -150,7 +164,7 @@ export class MCPOAuthHandler {
           }
         }
 
-        return hardenedFetch(url, {
+        return tokenFetch(url, {
           ...init,
           body: params.toString(),
           headers: newHeaders,
@@ -163,6 +177,13 @@ export class MCPOAuthHandler {
         signal: init?.signal ?? signal,
       });
     };
+  }
+
+  private static withDpopFetch(fetchFn: FetchLike, session?: DpopSession): FetchLike {
+    if (!session) {
+      return fetchFn;
+    }
+    return createDpopFetch({ session, nonceSlot: 'token', fetchFn });
   }
 
   /**
@@ -500,6 +521,7 @@ export class MCPOAuthHandler {
     resourceMetadata?: OAuthProtectedResourceMetadata,
     serverUrl?: string,
     clientSource?: OAuthClientSource,
+    dpop?: DpopBinding,
   ): OAuthStoredClientMetadata | undefined {
     if (!metadata || !serverUrl || !clientSource) {
       return undefined;
@@ -508,11 +530,39 @@ export class MCPOAuthHandler {
       ...metadata,
       server_url: new URL(serverUrl).href,
       client_source: clientSource,
+      ...(dpop && {
+        dpop_mode: dpop.mode,
+        dpop_alg: dpop.algorithm,
+        dpop_jkt: dpop.thumbprint,
+      }),
     };
     if (resourceMetadata?.resource) {
       storedMetadata.resource = new URL(resourceMetadata.resource).href;
     }
     return storedMetadata;
+  }
+
+  private static async attachDpopBinding(
+    flow: MCPOAuthFlowMetadata,
+    config: MCPOptions['oauth'] | undefined,
+    sessions: DpopSessionStore | undefined,
+  ): Promise<void> {
+    if (!flow.clientInfo?.client_id) {
+      throw new DpopError('session_lost', 'OAuth client registration is incomplete');
+    }
+    flow.dpop = await createDpopBinding({
+      sessions,
+      identity: {
+        tenantId: flow.tenantId,
+        userId: flow.userId,
+        serverName: flow.serverName,
+        clientId: flow.clientInfo.client_id,
+        algorithm: config?.dpop?.alg,
+      },
+      config,
+      serverMetadata: flow.metadata,
+      resourceMetadata: flow.resourceMetadata,
+    });
   }
 
   /**
@@ -553,6 +603,14 @@ export class MCPOAuthHandler {
       this.assertResourceBoundToServer(stored.server_url!, {
         resource: stored.resource,
       });
+    }
+    try {
+      assertDpopBindingMatchesConfig(storedDpopBinding(stored as Record<string, unknown>), config);
+    } catch (error) {
+      if (error instanceof DpopError) {
+        reauthenticate('no longer matches the configured DPoP profile');
+      }
+      throw error;
     }
 
     if (stored.client_source === 'dynamic') {
@@ -818,6 +876,7 @@ export class MCPOAuthHandler {
     findToken?: TokenMethods['findToken'],
     allowedAddresses?: string[] | null,
     tenantId?: string,
+    dpopSessions?: DpopSessionStore,
   ): Promise<{ authorizationUrl: string; flowId: string; flowMetadata: MCPOAuthFlowMetadata }> {
     logger.debug(
       `[MCPOAuth] initiateOAuthFlow called for ${serverName} with URL: ${sanitizeUrlForLogging(serverUrl)}`,
@@ -1023,6 +1082,7 @@ export class MCPOAuthHandler {
           oauthHeaders,
           ...(tenantId && { tenantId }),
         };
+        await this.attachDpopBinding(flowMetadata, config, dpopSessions);
 
         logger.debug('[MCPOAuth] Authorization flow ready', {
           flowId,
@@ -1238,6 +1298,7 @@ export class MCPOAuthHandler {
         ...(reusedClientCredentialSetId && { reusedClientCredentialSetId }),
         ...(tenantId && { tenantId }),
       };
+      await this.attachDpopBinding(flowMetadata, config, dpopSessions);
 
       const result = {
         authorizationUrl: authorizationUrl.toString(),
@@ -1281,6 +1342,7 @@ export class MCPOAuthHandler {
     ) => Promise<MCPOAuthTokens>,
     rollbackPersistedTokens?: (tokens: MCPOAuthTokens) => Promise<void>,
     expectedAttempt?: { createdAt: number; state: string },
+    dpopSessions?: DpopSessionStore,
   ): Promise<MCPOAuthTokens> {
     let observedFlowState: FlowState<MCPOAuthTokens> | null = null;
     try {
@@ -1309,6 +1371,17 @@ export class MCPOAuthHandler {
       if (!metadata.metadata || !metadata.clientInfo || !metadata.codeVerifier) {
         throw new Error('Invalid flow metadata');
       }
+      const dpopSession = await requireDpopSession(
+        dpopSessions,
+        {
+          tenantId: metadata.tenantId,
+          userId: metadata.userId,
+          serverName: metadata.serverName,
+          clientId: metadata.clientInfo.client_id,
+          algorithm: metadata.dpop?.algorithm,
+        },
+        metadata.dpop,
+      );
 
       let resource: URL | undefined;
       const sendResourceParameter = metadata.sendResourceParameter !== false;
@@ -1357,10 +1430,15 @@ export class MCPOAuthHandler {
           metadata.clientInfo,
           metadata.allowedDomains,
           metadata.allowedAddresses,
+          undefined,
+          dpopSession,
         ),
       }).catch((error: unknown) => {
         throw getSafeOAuthError(error, 'OAuth token exchange failed');
       });
+      if (dpopSession) {
+        assertDpopTokenType(tokens.token_type);
+      }
 
       logger.debug('[MCPOAuth] Token exchange successful', {
         flowId,
@@ -1374,6 +1452,7 @@ export class MCPOAuthHandler {
       let mcpTokens: MCPOAuthTokens = {
         ...tokens,
         credential_set_id: randomBytes(16).toString('hex'),
+        ...(dpopSession && { dpop_jkt: dpopSession.thumbprint }),
         obtained_at: Date.now(),
         expires_at:
           typeof tokens.expires_in === 'number' && Number.isFinite(tokens.expires_in)
@@ -1719,8 +1798,12 @@ export class MCPOAuthHandler {
     tokens: Record<string, unknown>,
     serverName: string,
     source: string,
+    dpopSession?: DpopSession,
   ): MCPOAuthTokens {
     const hasNewRefreshToken = !!tokens.refresh_token;
+    if (dpopSession) {
+      assertDpopTokenType(typeof tokens.token_type === 'string' ? tokens.token_type : undefined);
+    }
 
     logger.debug(`[MCPOAuth] Token refresh response (${source})`, {
       serverName,
@@ -1738,6 +1821,7 @@ export class MCPOAuthHandler {
 
     return {
       ...tokens,
+      ...(dpopSession && { dpop_jkt: dpopSession.thumbprint }),
       obtained_at: Date.now(),
       expires_at:
         typeof tokens.expires_in === 'number' && Number.isFinite(tokens.expires_in)
@@ -1783,13 +1867,15 @@ export class MCPOAuthHandler {
     serverName: string,
     signal?: AbortSignal,
     config?: MCPOptions['oauth'],
+    dpopSession?: DpopSession,
   ): Promise<Response> {
     tokenUrl = this.withoutResourceParameter(
       tokenUrl,
       this.shouldSendResourceParameter(config),
       serverName,
     );
-    const response = await oauthFetch(tokenUrl, { method: 'POST', headers, body, signal });
+    const requestFetch = this.withDpopFetch(oauthFetch, dpopSession);
+    const response = await requestFetch(tokenUrl, { method: 'POST', headers, body, signal });
     await this.assertRefreshEndpointAvailable(response, serverName);
     if (response.ok || !body.has('scope')) {
       return response;
@@ -1805,7 +1891,7 @@ export class MCPOAuthHandler {
       `[MCPOAuth] ${serverName} rejected the scope parameter on token refresh (HTTP ${response.status}); retrying without scope per RFC 6749 §6`,
     );
     body.delete('scope');
-    const retried = await oauthFetch(tokenUrl, { method: 'POST', headers, body, signal });
+    const retried = await requestFetch(tokenUrl, { method: 'POST', headers, body, signal });
     await this.assertRefreshEndpointAvailable(retried, serverName);
     return retried;
   }
@@ -1846,16 +1932,24 @@ export class MCPOAuthHandler {
       storedServerUrl?: string;
       clientSource?: OAuthClientSource;
       resource?: string;
+      dpop?: DpopBinding;
     },
     oauthHeaders: Record<string, string>,
     config?: MCPOptions['oauth'],
     allowedDomains?: string[] | null,
     allowedAddresses?: string[] | null,
     signal?: AbortSignal,
+    dpopSession?: DpopSession,
   ): Promise<MCPOAuthTokens> {
     logger.debug(`[MCPOAuth] Refreshing tokens for ${metadata.serverName}`);
 
     try {
+      if ((metadata.dpop || config?.dpop?.mode === 'required') && !dpopSession) {
+        throw new DpopError(
+          'session_lost',
+          'The DPoP key for this refresh grant is unavailable; interactive reauthentication is required',
+        );
+      }
       /** If we have stored client information from the original flow, use that first */
       if (metadata.clientInfo?.client_id) {
         logger.debug(
@@ -1890,6 +1984,11 @@ export class MCPOAuthHandler {
               server_url: metadata.storedServerUrl ?? '',
               client_source: metadata.clientSource,
               resource: metadata.resource,
+              ...(metadata.dpop && {
+                dpop_mode: metadata.dpop.mode,
+                dpop_alg: metadata.dpop.algorithm,
+                dpop_jkt: metadata.dpop.thumbprint,
+              }),
             },
             config,
           );
@@ -2068,6 +2167,7 @@ export class MCPOAuthHandler {
           metadata.serverName,
           signal,
           config,
+          dpopSession,
         );
 
         if (!response.ok) {
@@ -2076,7 +2176,12 @@ export class MCPOAuthHandler {
         }
 
         const tokens = await response.json();
-        return this.processRefreshResponse(tokens, metadata.serverName, 'stored client info');
+        return this.processRefreshResponse(
+          tokens,
+          metadata.serverName,
+          'stored client info',
+          dpopSession,
+        );
       }
 
       if (config?.token_url && config?.client_id) {
@@ -2155,6 +2260,7 @@ export class MCPOAuthHandler {
           metadata.serverName,
           signal,
           config,
+          dpopSession,
         );
 
         if (!response.ok) {
@@ -2163,7 +2269,12 @@ export class MCPOAuthHandler {
         }
 
         const tokens = await response.json();
-        return this.processRefreshResponse(tokens, metadata.serverName, 'pre-configured OAuth');
+        return this.processRefreshResponse(
+          tokens,
+          metadata.serverName,
+          'pre-configured OAuth',
+          dpopSession,
+        );
       }
 
       /** For auto-discovered OAuth, we need the server URL */
@@ -2211,7 +2322,7 @@ export class MCPOAuthHandler {
       };
 
       const oauthFetch = createHardenedOAuthFetch({ allowedDomains, allowedAddresses });
-      const response = await oauthFetch(
+      const response = await this.withDpopFetch(oauthFetch, dpopSession)(
         this.withoutResourceParameter(
           tokenUrl,
           this.shouldSendResourceParameter(config),
@@ -2232,7 +2343,12 @@ export class MCPOAuthHandler {
       }
 
       const tokens = await response.json();
-      return this.processRefreshResponse(tokens, metadata.serverName, 'auto-discovered OAuth');
+      return this.processRefreshResponse(
+        tokens,
+        metadata.serverName,
+        'auto-discovered OAuth',
+        dpopSession,
+      );
     } catch (error) {
       /** A rejected grant sends the user back through authorization; outages stay errors. */
       logger[error instanceof MCPTokenRefreshRejectedError ? 'warn' : 'error'](

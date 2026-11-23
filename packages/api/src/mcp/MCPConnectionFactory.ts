@@ -10,6 +10,9 @@ import type {
   OAuthProtectedResourceMetadata,
   OAuthStoredClientMetadata,
   OAuthClientSource,
+  DpopBinding,
+  DpopSession,
+  DpopSessionStore,
 } from '~/mcp/oauth';
 import type {
   OboTokenResolver,
@@ -29,7 +32,9 @@ import {
   getMCPOAuthLeaseId,
   OboTokenResolutionError,
   ReauthenticationRequiredError,
+  requireDpopSession,
   resolveOboToken,
+  storedDpopBinding,
 } from '~/mcp/oauth';
 import {
   isOAuthAuthenticationError,
@@ -111,6 +116,8 @@ export class MCPConnectionFactory {
   protected readonly user?: t.OAuthConnectionOptions['user'];
   protected readonly flowManager?: FlowStateManager<MCPOAuthTokens | null>;
   protected readonly tokenMethods?: TokenMethods;
+  protected readonly dpopSessions?: DpopSessionStore;
+  private connectionDpopSession?: DpopSession;
   protected signal?: AbortSignal;
   protected oauthStart?: t.OAuthStartHandler;
   protected oauthEnd?: () => Promise<void>;
@@ -453,6 +460,7 @@ export class MCPConnectionFactory {
         serverConfig: this.serverConfig,
         userId: this.userId,
         oauthTokens,
+        dpopSession: this.connectionDpopSession,
         useSSRFProtection: this.useSSRFProtection,
         allowedAddresses: this.allowedAddresses,
         ephemeralConnection: this.ephemeralConnection,
@@ -710,6 +718,7 @@ export class MCPConnectionFactory {
 
     this.user = options?.user;
     this.userId = options?.user?.id;
+    this.dpopSessions = options?.dpopSessions;
     this.upstreamTokenProvider = options?.upstreamTokenProvider;
     this.upstreamTokenProviderResolver = options?.upstreamTokenProviderResolver;
 
@@ -835,6 +844,7 @@ export class MCPConnectionFactory {
       serverConfig: this.serverConfig,
       userId: this.userId,
       oauthTokens,
+      dpopSession: this.connectionDpopSession,
       useSSRFProtection: this.useSSRFProtection,
       allowedAddresses: this.allowedAddresses,
       ephemeralConnection: this.ephemeralConnection,
@@ -908,6 +918,49 @@ export class MCPConnectionFactory {
 
   private getServerUrl(): string | undefined {
     return 'url' in this.serverConfig ? this.serverConfig.url : undefined;
+  }
+
+  private async resolveConnectionDpopSession(
+    tokens: MCPOAuthTokens | null,
+    clientInfo: OAuthClientInformation | undefined,
+    clientMetadata: Record<string, unknown> | undefined,
+  ): Promise<void> {
+    try {
+      const binding = storedDpopBinding(clientMetadata);
+      if (tokens?.token_type?.toLowerCase() !== 'dpop') {
+        if (binding) {
+          throw new Error('Bearer credential carries a DPoP binding');
+        }
+        this.connectionDpopSession = undefined;
+        return;
+      }
+      if (
+        !binding ||
+        !clientInfo?.client_id ||
+        !tokens.dpop_jkt ||
+        binding.thumbprint !== tokens.dpop_jkt
+      ) {
+        throw new Error('DPoP credential binding is incomplete');
+      }
+      const session = await requireDpopSession(
+        this.dpopSessions,
+        {
+          tenantId: this.tenantId,
+          userId: this.userId!,
+          serverName: this.serverName,
+          clientId: clientInfo.client_id,
+          algorithm: binding.algorithm,
+        },
+        binding,
+      );
+      if (!session) {
+        throw new Error('DPoP session is missing');
+      }
+      this.connectionDpopSession = session;
+    } catch {
+      this.connectionDpopSession = undefined;
+      throw new ReauthenticationRequiredError(this.serverName, 'binding');
+    }
   }
 
   private async initiateOAuthBeforeConnect(connection: MCPConnection): Promise<void> {
@@ -1018,6 +1071,8 @@ export class MCPConnectionFactory {
           oauth?.token_url,
           oauth?.token_exchange_method,
           oauth?.token_endpoint_auth_methods_supported,
+          oauth?.dpop?.mode,
+          oauth?.dpop?.alg,
         ]),
       )
       .digest('base64url');
@@ -1195,6 +1250,11 @@ export class MCPConnectionFactory {
           storedClient?.clientMetadata as Partial<OAuthStoredClientMetadata> | undefined,
           this.serverConfig.oauth,
         );
+        await this.resolveConnectionDpopSession(
+          tokens,
+          storedClient?.clientInfo,
+          storedClient?.clientMetadata,
+        );
         await this.adoptPublishedCredentials(tokens);
         logger.info(`${this.logPrefix} Loaded OAuth tokens`);
       }
@@ -1235,10 +1295,28 @@ export class MCPConnectionFactory {
       storedServerUrl?: string;
       clientSource?: OAuthClientSource;
       resource?: string;
+      dpop?: DpopBinding;
     },
     signal?: AbortSignal,
   ) => Promise<MCPOAuthTokens> {
     return async (refreshToken, metadata, signal) => {
+      let session: DpopSession | undefined;
+      try {
+        session = await requireDpopSession(
+          this.dpopSessions,
+          {
+            tenantId: this.tenantId,
+            userId: metadata.userId,
+            serverName: metadata.serverName,
+            clientId: metadata.clientInfo?.client_id ?? '',
+            algorithm: metadata.dpop?.algorithm,
+          },
+          metadata.dpop,
+        );
+      } catch {
+        throw new ReauthenticationRequiredError(this.serverName, 'binding');
+      }
+      this.connectionDpopSession = session;
       return await MCPOAuthHandler.refreshOAuthTokens(
         refreshToken,
         {
@@ -1250,12 +1328,14 @@ export class MCPConnectionFactory {
           storedServerUrl: metadata.storedServerUrl,
           clientSource: metadata.clientSource,
           resource: metadata.resource,
+          dpop: metadata.dpop,
         },
         this.serverConfig.oauth_headers ?? {},
         this.serverConfig.oauth,
         this.allowedDomains,
         this.allowedAddresses,
         signal,
+        session,
       );
     };
   }
@@ -1607,6 +1687,7 @@ export class MCPConnectionFactory {
           meta?.resourceMetadata,
           meta?.serverUrl,
           meta?.clientSource,
+          meta?.dpop,
         ),
         this.serverConfig.oauth,
       );
@@ -1956,6 +2037,7 @@ export class MCPConnectionFactory {
             if (!isRequestRecovery) {
               renewedTokens = refreshedTokens;
             }
+            connection.setDpopSession(this.connectionDpopSession);
             connection.setOAuthTokens(refreshedTokens);
             connection.emit('oauthHandled', 'silent-refresh' satisfies t.OAuthHandledSource);
             return;
@@ -2059,6 +2141,7 @@ export class MCPConnectionFactory {
               this.tokenMethods?.deleteTokens ? this.tokenMethods.findToken : undefined,
               this.allowedAddresses,
               this.tenantId,
+              ...(this.dpopSessions ? [this.dpopSessions] : []),
             ),
           );
 
@@ -2178,7 +2261,12 @@ export class MCPConnectionFactory {
             storedClient.clientMetadata as Partial<OAuthStoredClientMetadata> | undefined,
             this.serverConfig.oauth,
           );
-
+          await this.resolveConnectionDpopSession(
+            tokens,
+            storedClient.clientInfo,
+            storedClient.clientMetadata,
+          );
+          connection.setDpopSession(this.connectionDpopSession);
           connection.setOAuthTokens(tokens);
           await this.adoptPublishedCredentials(tokens);
           // Same rationale as the silent-refresh success path: invalidate the
@@ -2555,6 +2643,7 @@ export class MCPConnectionFactory {
           this.tokenMethods?.deleteTokens ? this.tokenMethods.findToken : undefined,
           this.allowedAddresses,
           this.tenantId,
+          ...(this.dpopSessions ? [this.dpopSessions] : []),
         ),
       );
 

@@ -138,6 +138,13 @@ const OAuthOptionsBaseSchema = z.object({
    * from user-managed servers.
    */
   send_resource_parameter: z.boolean().optional(),
+  /** DPoP proof-of-possession profile. Disabled by default for Bearer compatibility. */
+  dpop: z
+    .object({
+      mode: z.enum(['off', 'auto', 'required']).optional(),
+      alg: z.literal('ES256').optional(),
+    })
+    .optional(),
   /** OAuth revocation endpoint (optional - can be auto-discovered) */
   revocation_endpoint: z
     .string()

@@ -790,6 +790,17 @@ actions:
 #     #       properties:
 #     #         range: { type: string }
 #     #       required: [range]
+#   strict-dpop:
+#     type: streamable-http
+#     url: https://mcp.example.com/mcp
+#     requiresOAuth: true
+#     oauth:
+#       scope: openid mcp:read
+#       # `auto` negotiates advertised support; `required` forbids Bearer fallback.
+#       # Keys are ephemeral per user/server/registration; a lost key requires interactive OAuth.
+#       dpop:
+#         mode: required
+#         alg: ES256
 #   private-openid:
 #     type: streamable-http
 #     url: https://mcp.example.com/mcp

@@ -46,6 +46,19 @@ export interface DpopPolicy {
   algorithm: DpopAlgorithm;
 }
 
+export interface DpopConfig {
+  dpop?: {
+    mode?: DpopMode;
+    alg?: DpopAlgorithm;
+  };
+}
+
+export interface DpopBinding {
+  mode: DpopMode;
+  algorithm: DpopAlgorithm;
+  thumbprint: string;
+}
+
 export interface DpopFetchOptions {
   session: DpopProofProvider;
   nonceSlot: DpopNonceSlot;
