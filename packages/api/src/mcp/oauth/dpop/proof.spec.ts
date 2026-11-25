@@ -74,6 +74,17 @@ describe('DPoP proofs', () => {
     expect(session.thumbprint).toBe(expected);
     expect(dpopJwkThumbprint(jwk)).toBe(expected);
   });
+
+  it('round-trips the private JWK without changing the binding or signature', async () => {
+    const session = await DpopSession.create();
+    const restored = DpopSession.fromPrivateJwk(session.exportPrivateJwk());
+    expect(restored.thumbprint).toBe(session.thumbprint);
+    const proof = await restored.createProof({
+      url: 'https://mcp.example.com/mcp',
+      method: 'POST',
+    });
+    expect(verify(proof)).toBe(true);
+  });
 });
 
 describe('DpopSessionStore', () => {
@@ -103,5 +114,30 @@ describe('DpopSessionStore', () => {
     await expect(store.get(identity)).resolves.toBe(first);
     expect(store.delete(identity)).toBe(true);
     expect(await store.getOrCreate(identity)).not.toBe(first);
+  });
+
+  it('evicts the least recently used idle session and preserves active sessions', async () => {
+    let now = 0;
+    const clock = jest.spyOn(Date, 'now').mockImplementation(() => ++now);
+    try {
+      const store = new DpopSessionStore({ maxSessions: 2 });
+      const identity = {
+        tenantId: 'tenant-a',
+        userId: 'user-a',
+        serverName: 'issuerd',
+        clientId: 'client-a',
+      };
+      const first = await store.getOrCreate(identity);
+      const second = await store.getOrCreate({ ...identity, userId: 'user-b' });
+      await first.createProof({ url: 'https://mcp.example.com/mcp' });
+      const third = await store.getOrCreate({ ...identity, userId: 'user-c' });
+
+      expect(await store.get({ ...identity, userId: 'user-b' })).toBeUndefined();
+      expect(await store.get(identity)).toBe(first);
+      expect(await store.get({ ...identity, userId: 'user-c' })).toBe(third);
+      expect(second).not.toBe(first);
+    } finally {
+      clock.mockRestore();
+    }
   });
 });

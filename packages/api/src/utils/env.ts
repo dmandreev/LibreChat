@@ -658,6 +658,24 @@ export function processMCPEnv(params: {
         processedOAuth[key] = originalValue;
       }
     }
+    if (newObj.oauth.ciba) {
+      processedOAuth.ciba = Object.fromEntries(
+        Object.entries(newObj.oauth.ciba).map(([key, value]) => [
+          key,
+          typeof value === 'string'
+            ? processSingleValue({
+                agent,
+                user,
+                body,
+                dbSourced,
+                beforeCredentialResolution,
+                originalValue: value,
+                customUserVars,
+              })
+            : value,
+        ]),
+      );
+    }
     newObj.oauth = processedOAuth;
   }
 

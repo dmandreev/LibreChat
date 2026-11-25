@@ -129,6 +129,9 @@ export function applyToolCallDelta(
       contentPart.tool_call.auth = delta.delta.auth;
       contentPart.tool_call.expires_at = delta.delta.expires_at;
     }
+    if (delta.delta.ciba != null) {
+      contentPart.tool_call.ciba = delta.delta.ciba;
+    }
     next = updateContent(next, index, contentPart, false, metadata);
   }
   return next;

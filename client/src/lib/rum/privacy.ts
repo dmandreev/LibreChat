@@ -1,3 +1,4 @@
+import { redactCibaText } from 'librechat-data-provider';
 import type { RumRecorderConfig } from '@hyperdx/otel-web-session-recorder';
 import type { RumOtelWebExporterOptions } from '@hyperdx/otel-web';
 
@@ -130,7 +131,7 @@ function sanitizeAttributes(
         })
         .join(', ');
     } else {
-      attributes[key] = sanitizeUrlReferences(value);
+      attributes[key] = redactCibaText(sanitizeUrlReferences(value));
     }
   }
 }
@@ -142,8 +143,8 @@ function sanitizeNodes(root: SnapshotNode): void {
     if (!node) continue;
     if ('attributes' in node) sanitizeAttributes(node.attributes);
     if ('childNodes' in node) pending.push(...node.childNodes);
-    if (node.type === 3 && node.isStyle) {
-      node.textContent = sanitizeUrlReferences(node.textContent);
+    if (node.type === 3) {
+      node.textContent = redactCibaText(sanitizeUrlReferences(node.textContent));
     }
   }
 }
@@ -172,13 +173,13 @@ export function sanitizeReplayEvent(event: ReplayEvent, pathname: string): Repla
     for (const addition of event.data.adds) sanitizeNodes(addition.node);
     for (const attribute of event.data.attributes) sanitizeAttributes(attribute.attributes);
     for (const text of event.data.texts) {
-      if (text.value != null) text.value = sanitizeUrlReferences(text.value);
+      if (text.value != null) text.value = redactCibaText(sanitizeUrlReferences(text.value));
     }
   } else if (event.type === 3 && event.data.source === 8) {
     for (const addition of event.data.adds ?? [])
-      addition.rule = sanitizeUrlReferences(addition.rule);
+      addition.rule = redactCibaText(sanitizeUrlReferences(addition.rule));
   } else if (event.type === 3 && event.data.source === 13 && event.data.set?.value != null) {
-    event.data.set.value = sanitizeUrlReferences(event.data.set.value);
+    event.data.set.value = redactCibaText(sanitizeUrlReferences(event.data.set.value));
   }
   return event;
 }
@@ -220,7 +221,10 @@ export function sanitizeSpanAttributes(
             ];
           }
         }
-        return [key, typeof value === 'string' ? sanitizeUrlReferences(value) : value];
+        return [
+          key,
+          typeof value === 'string' ? redactCibaText(sanitizeUrlReferences(value)) : value,
+        ];
       }),
   );
 }

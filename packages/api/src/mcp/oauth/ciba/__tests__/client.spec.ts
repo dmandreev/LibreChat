@@ -139,4 +139,40 @@ describe('CIBA client boundaries', () => {
     const client = new CibaClient({ clientId: 'client', fetchFn, requestTimeoutMs: 5 });
     await expect(client.start(startInput)).rejects.toMatchObject({ code: 'timeout' });
   });
+
+  it('returns unavailable for a polling timeout and cancelled for caller cancellation', async () => {
+    const fetchFn = jest.fn(
+      (_url: string | URL, init?: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(new Error('aborted')));
+        }),
+    );
+    const controller = new AbortController();
+    const client = new CibaClient({
+      clientId: 'client',
+      fetchFn,
+      requestTimeoutMs: 5,
+      signal: controller.signal,
+    });
+    await expect(
+      client.poll({
+        tokenEndpoint: startInput.tokenEndpoint,
+        authReqId: 'request',
+        resource: startInput.resource,
+        scope: startInput.scope,
+        intervalMs: 5000,
+      }),
+    ).resolves.toEqual({ kind: 'unavailable' });
+
+    controller.abort();
+    await expect(client.start(startInput)).rejects.toMatchObject({ code: 'cancelled' });
+  });
+
+  it('rejects an oversized response before buffering it', async () => {
+    const client = new CibaClient({
+      clientId: 'client',
+      fetchFn: async () => new Response('x'.repeat(64 * 1024 + 1)),
+    });
+    await expect(client.start(startInput)).rejects.toMatchObject({ code: 'invalid_response' });
+  });
 });

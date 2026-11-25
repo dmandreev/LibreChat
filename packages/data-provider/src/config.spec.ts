@@ -69,6 +69,19 @@ describe('local configuration cache limits', () => {
       false,
     );
   });
+
+  it('accepts bounded DPoP session limits and rejects invalid values', () => {
+    expect(
+      configSchema.parse({ version: '1.3.18', mcpSettings: { dpop: { maxSessions: 1 } } })
+        .mcpSettings?.dpop,
+    ).toEqual({ maxSessions: 1 });
+    for (const maxSessions of [0, -1, 1.5, 10_001]) {
+      expect(
+        configSchema.safeParse({ version: '1.3.18', mcpSettings: { dpop: { maxSessions } } })
+          .success,
+      ).toBe(false);
+    }
+  });
 });
 
 describe('independent browser replay opt-in', () => {

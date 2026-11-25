@@ -16,6 +16,7 @@ export interface CibaClientConfig {
   fetchFn?: FetchLike;
   requestTimeoutMs?: number;
   dpopSession?: DpopSession;
+  signal?: AbortSignal;
 }
 
 export interface CibaStartInput {

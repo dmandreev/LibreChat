@@ -1,4 +1,5 @@
 import { randomUUID } from 'crypto';
+import { containsCibaSecrets } from 'librechat-data-provider';
 import type { CibaOperationRecord, CibaOperationState } from '~/models/cibaOperation';
 import { createCibaOperationModel } from '~/models/cibaOperation';
 import { createIndexesWithRetry } from '~/utils/retry';
@@ -105,18 +106,8 @@ function scopeFilter(scope: CibaOperationScope | CibaOperationByOperationScope) 
 }
 
 function assertSafePayload(value: unknown): void {
-  if (Array.isArray(value)) {
-    value.forEach(assertSafePayload);
-    return;
-  }
-  if (!value || typeof value !== 'object') {
-    return;
-  }
-  for (const [key, nested] of Object.entries(value)) {
-    if (['access_token', 'refresh_token', 'id_token', 'private_key', 'dpop_proof'].includes(key)) {
-      throw new Error('secret_payload');
-    }
-    assertSafePayload(nested);
+  if (containsCibaSecrets(value)) {
+    throw new Error('secret_payload');
   }
 }
 
@@ -282,7 +273,10 @@ export function createCibaOperationStore(mongoose: typeof import('mongoose')): C
 
   async function cancel(scope: CibaOperationScope, now: Date): Promise<CibaOperationRecord | null> {
     return Model.findOneAndUpdate(
-      { ...scopeFilter(scope), state: { $in: ['requires_approval', 'pending'] } },
+      {
+        ...scopeFilter(scope),
+        state: { $in: ['requires_approval', 'pending', 'approved', 'executing'] },
+      },
       { $set: { state: 'cancelled', updatedAt: now }, $inc: { version: 1 } },
       { new: true },
     ).lean();

@@ -184,6 +184,52 @@ it('sanitizes structured style mutations, CSSOM rules and declaration updates', 
   expect(JSON.stringify([mutation, rule, declaration])).not.toContain(secret);
 });
 
+it('redacts CIBA arguments and provider request identifiers in replay and spans', () => {
+  const payload = JSON.stringify({
+    ciba: {
+      operationId: 'provider-operation',
+      arguments: { id: 'target', password: secret, confirmation: 'DELETE' },
+    },
+  });
+  const event = sanitizeReplayEvent(
+    {
+      type: 3,
+      timestamp: 1,
+      data: {
+        source: 0,
+        adds: [],
+        removes: [],
+        texts: [{ id: 1, value: payload }],
+        attributes: [],
+      },
+    },
+    '/c/new',
+  );
+  const snapshot = sanitizeReplayEvent(
+    {
+      type: 2,
+      timestamp: 1,
+      data: {
+        initialOffset: { top: 0, left: 0 },
+        node: { type: 0, id: 1, childNodes: [{ type: 3, id: 2, textContent: payload }] },
+      },
+    },
+    '/c/new',
+  );
+  const attributes = sanitizeSpanAttributes({ 'http.request.body': payload });
+  for (const value of [
+    JSON.stringify(event),
+    JSON.stringify(snapshot),
+    JSON.stringify(attributes),
+  ]) {
+    expect(value).not.toContain(secret);
+    expect(value).not.toContain('provider-operation');
+    expect(value).toContain('target');
+    expect(value).toContain('DELETE');
+    expect(value).toContain('[redacted]');
+  }
+});
+
 it('sanitizes SDK document/referrer/network span attributes and standalone query values', () => {
   const attributes = sanitizeSpanAttributes({
     'location.href': url,

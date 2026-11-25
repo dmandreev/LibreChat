@@ -12,6 +12,30 @@ import { CibaError } from './errors';
 const MAX_BODY_BYTES = 64 * 1024;
 const GRANT = 'urn:openid:params:grant-type:ciba';
 
+async function readBody(response: Response): Promise<string> {
+  if (!response.body) {
+    return '';
+  }
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > MAX_BODY_BYTES) {
+        await reader.cancel().catch(() => undefined);
+        throw new CibaError('invalid_response', 'CIBA response is too large');
+      }
+      chunks.push(value);
+    }
+    return Buffer.concat(chunks).toString('utf8');
+  } finally {
+    reader.releaseLock();
+  }
+}
+
 export class CibaClient {
   public readonly id: string;
   private readonly config: CibaClientConfig;
@@ -83,7 +107,16 @@ export class CibaClient {
       auth_req_id: input.authReqId,
       resource: input.resource,
     });
-    const { status, body: response } = await this.post(input.tokenEndpoint, body);
+    let status: number;
+    let response: Record<string, unknown>;
+    try {
+      ({ status, body: response } = await this.post(input.tokenEndpoint, body));
+    } catch (error) {
+      if (error instanceof CibaError && error.code === 'timeout') {
+        return { kind: 'unavailable' };
+      }
+      throw error;
+    }
     if (status === 200) {
       if (
         typeof response.access_token !== 'string' ||
@@ -182,7 +215,12 @@ export class CibaClient {
     } else {
       body.set('client_id', this.config.clientId);
     }
+    if (this.config.signal?.aborted) {
+      throw new CibaError('cancelled');
+    }
     const controller = new AbortController();
+    const onAbort = () => controller.abort(this.config.signal?.reason);
+    this.config.signal?.addEventListener('abort', onAbort, { once: true });
     const timeout = setTimeout(() => controller.abort(), this.timeoutMs);
     try {
       const response = await this.fetchFn(endpoint, {
@@ -191,10 +229,7 @@ export class CibaClient {
         body,
         signal: controller.signal,
       });
-      const text = await response.text();
-      if (Buffer.byteLength(text, 'utf8') > MAX_BODY_BYTES) {
-        throw new CibaError('invalid_response', 'CIBA response is too large');
-      }
+      const text = await readBody(response);
       let parsed: Record<string, unknown> = {};
       if (text) {
         try {
@@ -211,12 +246,16 @@ export class CibaClient {
       if (error instanceof CibaError) {
         throw error;
       }
+      if (this.config.signal?.aborted) {
+        throw new CibaError('cancelled');
+      }
       if (controller.signal.aborted) {
         throw new CibaError('timeout');
       }
       throw new CibaError('unavailable');
     } finally {
       clearTimeout(timeout);
+      this.config.signal?.removeEventListener('abort', onAbort);
     }
   }
 }

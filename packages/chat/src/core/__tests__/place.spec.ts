@@ -197,6 +197,18 @@ describe('placing a pause', () => {
 
 describe('a pending OAuth prompt', () => {
   it('becomes the run step and the delta that draw its tool call', () => {
+    const ciba: Agents.CibaApprovalView = {
+      id: 'operation',
+      serverName: 'github',
+      state: 'requires_approval',
+      operationId: 'provider-operation',
+      tool: 'users_delete',
+      subject: 'subject',
+      bindingMessage: 'Delete one exact user',
+      arguments: { id: 'target', confirmation: 'DELETE' },
+      approvalUrl: 'https://example.test/authorize',
+      expiresAt: 5,
+    };
     const steps = oauthPromptSteps({
       stepId: 'step-1',
       runId: 'r-1',
@@ -205,6 +217,7 @@ describe('a pending OAuth prompt', () => {
       toolName: 'oauth_mcp_github',
       authURL: 'https://example.test/authorize',
       expiresAt: 5,
+      ciba,
     });
 
     expect(steps.map((step) => step.event)).toEqual([
@@ -219,7 +232,7 @@ describe('a pending OAuth prompt', () => {
     });
     expect(steps[1].data).toMatchObject({
       id: 'step-1',
-      delta: { auth: 'https://example.test/authorize', expires_at: 5 },
+      delta: { auth: 'https://example.test/authorize', expires_at: 5, ciba },
     });
   });
 });

@@ -143,7 +143,7 @@ function isUserConnectionKeyForUser(key: string, userId: string): boolean {
 export abstract class UserConnectionManager {
   // Connections shared by all users.
   public appConnections: ConnectionsRepository | null = null;
-  public readonly dpopSessions: DpopSessionStore = new DpopSessionStore();
+  public readonly dpopSessions: DpopSessionStore;
   // Connections per userId -> serverName/capability profile -> connection
   protected userConnections: Map<string, Map<string, MCPConnection>> = new Map();
   /** Last activity timestamp for users (not per server) */
@@ -176,6 +176,10 @@ export abstract class UserConnectionManager {
 
   /** Records connections whose distributed publication authority was replaced during renewal. */
   private readonly lostToolPublicationLeases: WeakSet<MCPConnection> = new WeakSet();
+
+  constructor(dpopMaxSessions?: number) {
+    this.dpopSessions = new DpopSessionStore({ maxSessions: dpopMaxSessions });
+  }
 
   /** Returns the cache-publication generation captured for a durable connection. */
   public getToolPublicationGeneration(connection: MCPConnection): string | undefined {
@@ -1682,6 +1686,7 @@ export abstract class UserConnectionManager {
      */
     if ((this.userConnections.get(userId)?.size ?? 0) === 0) {
       this.userLastActivity.delete(userId);
+      this.dpopSessions.deleteUser({ userId, tenantId: getTenantId() });
     }
   }
 

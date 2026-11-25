@@ -90,6 +90,7 @@ import { MCPServerCatalogRecoveryTracker } from './catalog/recovery';
 import { getToolUiResourceUri, isToolHiddenFromApp } from './apps';
 import { MCPServerInspector } from './registry/MCPServerInspector';
 import { MCPServersRegistry } from './registry/MCPServersRegistry';
+import { createHardenedOAuthFetch } from './oauth/hardenedFetch';
 import { RunGrantPolicyError } from '~/agents/authority/policy';
 import { UserConnectionManager } from './UserConnectionManager';
 import { ConnectionsRepository } from './ConnectionsRepository';
@@ -186,8 +187,9 @@ export class MCPManager extends UserConnectionManager {
     catalogRecoveryMaxDetachedDiscoveries?: number,
     private readonly appBindingCodec: MCPAppBindingCodec | undefined = undefined,
     cibaStore?: CibaOperationStore,
+    dpopMaxSessions?: number,
   ) {
-    super();
+    super(dpopMaxSessions);
     this.cibaStore = cibaStore;
     this.catalogRecoveryTracker = new MCPServerCatalogRecoveryTracker(
       catalogRecoveryMaxStateEntries,
@@ -216,6 +218,7 @@ export class MCPManager extends UserConnectionManager {
       catalogRecoveryMaxDetachedDiscoveries?: number;
       appBindingCodec?: MCPAppBindingCodec;
       cibaStore?: CibaOperationStore;
+      dpopMaxSessions?: number;
     },
   ): Promise<MCPManager> {
     if (MCPManager.instance) throw new Error('MCPManager has already been initialized.');
@@ -224,6 +227,7 @@ export class MCPManager extends UserConnectionManager {
       options?.catalogRecoveryMaxDetachedDiscoveries,
       options?.appBindingCodec,
       options?.cibaStore,
+      options?.dpopMaxSessions,
     );
     await MCPManager.instance.initialize(configs);
     return MCPManager.instance;
@@ -2102,6 +2106,7 @@ Please follow these instructions when using tools from the respective MCP server
               requestTool,
               oauthStart,
               oauthEnd,
+              signal: options?.signal,
             });
             stepUpHandled = true;
           }
@@ -2401,7 +2406,7 @@ Please follow these instructions when using tools from the respective MCP server
     if (!config) {
       return { status: 'not_found' as const };
     }
-    const service = this.createCibaService(undefined, config);
+    const service = await this.createCibaService(undefined, config, user);
     return service.cancel({
       id: operationId,
       tenantId: getTenantId(),
@@ -2410,16 +2415,23 @@ Please follow these instructions when using tools from the respective MCP server
     });
   }
 
-  private createCibaService(
+  private async createCibaService(
     connection: MCPConnection | undefined,
     config: t.MCPOptions,
-  ): CibaService {
+    user?: IUser,
+    signal?: AbortSignal,
+  ): Promise<CibaService> {
     if (!this.cibaStore) {
       throw new CibaError('unavailable', 'CIBA persistence is not configured');
     }
     if (!config.oauth?.client_id) {
       throw new CibaError('unknown', 'CIBA client_id is required');
     }
+    const { allowedDomains, allowedAddresses } =
+      await MCPServersRegistry.getInstance().resolveAllowlists({
+        userId: user?.id,
+        role: user?.role,
+      });
     return new CibaService({
       store: this.cibaStore,
       client: new CibaClient({
@@ -2428,6 +2440,8 @@ Please follow these instructions when using tools from the respective MCP server
         tokenEndpointAuthMethod: issuerdClientAuthMethod(config.oauth),
         requestTimeoutMs: config.oauth.ciba?.requestTimeoutMs,
         dpopSession: connection?.getDpopSession(),
+        fetchFn: createHardenedOAuthFetch({ allowedDomains, allowedAddresses }),
+        signal,
       }),
     });
   }
@@ -2443,6 +2457,7 @@ Please follow these instructions when using tools from the respective MCP server
     requestTool,
     oauthStart,
     oauthEnd,
+    signal,
   }: {
     error: IssuerdStepUpRequiredError;
     connection: MCPConnection;
@@ -2454,12 +2469,13 @@ Please follow these instructions when using tools from the respective MCP server
     requestTool: () => Promise<t.MCPToolCallResponse>;
     oauthStart?: t.OAuthStartHandler;
     oauthEnd?: () => Promise<void>;
+    signal?: AbortSignal;
   }): Promise<CallToolResult> {
     if (!config.oauth?.ciba?.enabled || !user?.id || !user.username || !oauthStart) {
       throw error;
     }
     const challenge = error.challenge;
-    const service = this.createCibaService(connection, config);
+    const service = await this.createCibaService(connection, config, user, signal);
     const ordinaryToken = connection.getOAuthAccessToken();
     const operationInput: CibaStartOperation = {
       tenantId: getTenantId(),
@@ -2469,7 +2485,10 @@ Please follow these instructions when using tools from the respective MCP server
       operationId: challenge.operationId,
       subject: issuerdSubject(ordinaryToken, user.openidId ?? user.id),
       arguments: toolArguments ?? {},
-      approvalTimeoutMs: challenge.expiresIn * 1000,
+      approvalTimeoutMs: Math.min(
+        challenge.expiresIn * 1000,
+        config.oauth.ciba.approvalTimeoutMs ?? challenge.expiresIn * 1000,
+      ),
       maxGrantSeconds: Math.min(
         ISSUERD_MAX_GRANT_SECONDS,
         config.oauth.ciba.maxGrantSeconds ?? ISSUERD_MAX_GRANT_SECONDS,
@@ -2486,6 +2505,7 @@ Please follow these instructions when using tools from the respective MCP server
         ...(issuerdReturnTo(config.oauth) && { return_to: issuerdReturnTo(config.oauth)! }),
       },
     };
+    signal?.throwIfAborted();
     const started = await service.start(operationInput);
     if (
       !started.operation ||
@@ -2513,8 +2533,9 @@ Please follow these instructions when using tools from the respective MCP server
       });
       let result = await service.poll(scope);
       while (['requires_approval', 'pending', 'unavailable'].includes(result.status)) {
-        await new Promise((resolve) =>
-          setTimeout(resolve, Math.max(5000, config.oauth?.ciba?.pollIntervalMs ?? 5000)),
+        await this.waitForCibaPoll(
+          Math.max(5000, config.oauth?.ciba?.pollIntervalMs ?? 5000),
+          signal,
         );
         result = await service.poll(scope);
       }
@@ -2522,14 +2543,24 @@ Please follow these instructions when using tools from the respective MCP server
         throw this.cibaFailure(result.status);
       }
       validateStepUpGrant(result.grant);
-      const completed = await service.execute(scope, result.grant, async (accessToken) => {
-        connection.setAuthorizationHeader(accessToken);
-        return requestTool();
-      });
+      const completed = await service.execute(
+        scope,
+        result.grant,
+        async (accessToken) => {
+          connection.setAuthorizationHeader(accessToken);
+          return requestTool();
+        },
+        signal,
+      );
       if (completed.status !== 'completed') {
         throw this.cibaFailure(completed.status);
       }
       return completed.result as CallToolResult;
+    } catch (error) {
+      if (signal?.aborted || (error instanceof CibaError && error.code === 'cancelled')) {
+        await service.cancel(scope).catch(() => undefined);
+      }
+      throw error;
     } finally {
       connection.setStepUpPending(false);
       if (ordinaryToken) {
@@ -2539,8 +2570,30 @@ Please follow these instructions when using tools from the respective MCP server
     }
   }
 
+  private async waitForCibaPoll(ms: number, signal?: AbortSignal): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const onAbort = () => {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
+        reject(new CibaError('cancelled'));
+      };
+      const timer = setTimeout(() => {
+        signal?.removeEventListener('abort', onAbort);
+        resolve();
+      }, ms);
+      if (signal?.aborted) {
+        onAbort();
+        return;
+      }
+      signal?.addEventListener('abort', onAbort, { once: true });
+    });
+  }
+
   private cibaFailure(status: string): CibaError {
-    if (status === 'denied' || status === 'cancelled') {
+    if (status === 'cancelled') {
+      return new CibaError('cancelled');
+    }
+    if (status === 'denied') {
       return new CibaError('access_denied');
     }
     if (status === 'expired') {

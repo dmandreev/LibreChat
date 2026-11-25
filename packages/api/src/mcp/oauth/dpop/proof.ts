@@ -1,6 +1,7 @@
 import { promisify } from 'util';
-import { createHash, generateKeyPair, sign } from 'crypto';
-import type { DpopKeyPair, DpopProofOptions, DpopPublicJwk } from './types';
+import { createHash, createPrivateKey, createPublicKey, generateKeyPair, sign } from 'crypto';
+import type { JsonWebKey } from 'crypto';
+import type { DpopKeyPair, DpopPrivateJwk, DpopProofOptions, DpopPublicJwk } from './types';
 import { DpopError } from './errors';
 
 const generateKeyPairAsync = promisify(generateKeyPair);
@@ -48,6 +49,51 @@ export async function generateDpopKeyPair(): Promise<DpopKeyPair> {
     publicKey,
     privateKey,
     publicJwk: { kty: 'EC', crv: 'P-256', x: exported.x, y: exported.y },
+  };
+}
+
+export function exportDpopPrivateJwk(keys: DpopKeyPair): string {
+  const exported = keys.privateKey.export({ format: 'jwk' }) as Partial<DpopPrivateJwk>;
+  if (
+    exported.kty !== 'EC' ||
+    exported.crv !== 'P-256' ||
+    typeof exported.x !== 'string' ||
+    typeof exported.y !== 'string' ||
+    typeof exported.d !== 'string'
+  ) {
+    throw new DpopError('invalid_key', 'Unable to export the DPoP key');
+  }
+  return JSON.stringify({
+    kty: exported.kty,
+    crv: exported.crv,
+    x: exported.x,
+    y: exported.y,
+    d: exported.d,
+  });
+}
+
+export function importDpopPrivateJwk(value: string): DpopKeyPair {
+  let parsed: Partial<DpopPrivateJwk>;
+  try {
+    parsed = JSON.parse(value) as Partial<DpopPrivateJwk>;
+  } catch {
+    throw new DpopError('invalid_key', 'Unable to restore the DPoP key');
+  }
+  if (
+    parsed.kty !== 'EC' ||
+    parsed.crv !== 'P-256' ||
+    typeof parsed.x !== 'string' ||
+    typeof parsed.y !== 'string' ||
+    typeof parsed.d !== 'string'
+  ) {
+    throw new DpopError('invalid_key', 'Unable to restore the DPoP key');
+  }
+  const privateKey = createPrivateKey({ key: parsed as JsonWebKey, format: 'jwk' });
+  const publicKey = createPublicKey(privateKey);
+  return {
+    publicKey,
+    privateKey,
+    publicJwk: { kty: 'EC', crv: 'P-256', x: parsed.x, y: parsed.y },
   };
 }
 

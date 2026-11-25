@@ -26,8 +26,10 @@ jest.mock('@librechat/data-schemas', () => ({
     getStore: jest.fn(),
     run: jest.fn((_context, fn: () => Promise<unknown>) => fn()),
   },
-  encryptV2: jest.fn(async (val: string) => `enc:${val}`),
-  decryptV2: jest.fn(async (val: string) => val.replace(/^enc:/, '')),
+  encryptV2: jest.fn(async (val: string) => `enc:${Buffer.from(val).toString('base64')}`),
+  decryptV2: jest.fn(async (val: string) =>
+    Buffer.from(val.replace(/^enc:/, ''), 'base64').toString('utf8'),
+  ),
 }));
 
 jest.mock('~/auth', () => ({
@@ -77,7 +79,12 @@ interface InteractiveResult {
   dpopSessions: DpopSessionStore;
 }
 
-async function interactive(server: DpopTestServer, useDpop = true): Promise<InteractiveResult> {
+async function interactive(
+  server: DpopTestServer,
+  useDpop = true,
+  callbackSessions?: DpopSessionStore,
+  serverName = SERVER_NAME,
+): Promise<InteractiveResult> {
   const dpopSessions = new DpopSessionStore();
   const tokenStore = new InMemoryTokenStore();
   const tokenMethods: TokenMethods = {
@@ -89,7 +96,7 @@ async function interactive(server: DpopTestServer, useDpop = true): Promise<Inte
   };
   const flowManager = createFlowManager();
   const basic: t.BasicConnectionOptions = {
-    serverName: SERVER_NAME,
+    serverName,
     serverConfig: {
       type: 'streamable-http',
       url: server.url,
@@ -116,9 +123,13 @@ async function interactive(server: DpopTestServer, useDpop = true): Promise<Inte
   const oauthStart = jest.fn(async (authorizationUrl: string) => {
     const response = await fetch(authorizationUrl, { redirect: 'manual' });
     const code = new URL(response.headers.get('location')!).searchParams.get('code')!;
-    const flowId = MCPOAuthHandler.generateFlowId(USER_ID, SERVER_NAME);
+    const flowId = MCPOAuthHandler.generateFlowId(USER_ID, serverName);
     const state = await flowManager.getFlowState(flowId, 'mcp_oauth');
     const metadata = state!.metadata as MCPOAuthFlowMetadata;
+    if (useDpop) {
+      expect(metadata.dpopKey).toEqual(expect.any(String));
+      expect(metadata.dpopKey).not.toContain('P-256');
+    }
     clientInfo = metadata.clientInfo!;
     clientMetadata = MCPOAuthHandler.buildStoredClientMetadata(
       metadata.metadata,
@@ -135,7 +146,7 @@ async function interactive(server: DpopTestServer, useDpop = true): Promise<Inte
       async (exchanged, completePersistedFlow) => {
         const stored = await MCPTokenStorage.storeTokens({
           userId: USER_ID,
-          serverName: SERVER_NAME,
+          serverName,
           tokens: exchanged,
           ...tokenMethods,
           clientInfo,
@@ -146,10 +157,14 @@ async function interactive(server: DpopTestServer, useDpop = true): Promise<Inte
       },
       undefined,
       undefined,
-      dpopSessions,
+      callbackSessions ?? dpopSessions,
     );
   });
-  const connection = await MCPConnectionFactory.create(basic, { ...options, oauthStart });
+  const connection = await MCPConnectionFactory.create(basic, {
+    ...options,
+    dpopSessions: callbackSessions ?? dpopSessions,
+    oauthStart,
+  });
   expect(oauthStart).toHaveBeenCalledTimes(1);
   return { connection, tokens, clientInfo, clientMetadata, basic, options, dpopSessions };
 }
@@ -186,6 +201,31 @@ describe('MCPConnectionFactory with strict DPoP', () => {
       body: '{}',
     });
     expect(stolen.status).toBe(401);
+  });
+
+  it('completes the interactive callback on a different replica', async () => {
+    server = await createDpopTestServer();
+    const result = await interactive(server, true, new DpopSessionStore());
+    connections.push(result.connection);
+
+    expect(await result.connection.isConnected()).toBe(true);
+    expect((await result.connection.fetchTools()).some((tool) => tool.name === 'echo')).toBe(true);
+    expect(result.tokens.token_type).toBe('DPoP');
+    expect(result.tokens.dpop_jkt).toBe(result.clientMetadata.dpop_jkt);
+  });
+
+  it('isolates DPoP keys by MCP server registration', async () => {
+    server = await createDpopTestServer();
+    const first = await interactive(server);
+    const second = await interactive(server, true, undefined, 'strict-dpop-secondary');
+    connections.push(first.connection, second.connection);
+
+    expect(first.tokens.dpop_jkt).not.toBe(second.tokens.dpop_jkt);
+    expect(new Set(server.tokenProofs.map((proof) => proof.jkt)).size).toBe(2);
+    expect(await first.connection.isConnected()).toBe(true);
+    expect(await second.connection.isConnected()).toBe(true);
+    expect((await first.connection.fetchTools()).some((tool) => tool.name === 'echo')).toBe(true);
+    expect((await second.connection.fetchTools()).some((tool) => tool.name === 'echo')).toBe(true);
   });
 
   it('refreshes with the original DPoP key and preserves token_type in storage', async () => {

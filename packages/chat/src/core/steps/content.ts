@@ -388,6 +388,7 @@ function writeContent(
       type: ToolCallTypes.TOOL_CALL,
       auth: contentPart.tool_call.auth,
       expires_at: contentPart.tool_call.expires_at,
+      ciba: contentPart.tool_call.ciba,
       toolPreparationStartedAt:
         contentPart.tool_call.toolPreparationStartedAt ??
         existingToolCall?.toolPreparationStartedAt,

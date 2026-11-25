@@ -12,6 +12,10 @@ export interface DpopPublicJwk {
   y: string;
 }
 
+export interface DpopPrivateJwk extends DpopPublicJwk {
+  d: string;
+}
+
 export interface DpopKeyPair {
   publicKey: KeyObject;
   privateKey: KeyObject;

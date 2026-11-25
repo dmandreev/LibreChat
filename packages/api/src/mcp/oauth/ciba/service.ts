@@ -57,6 +57,9 @@ export class CibaService {
     try {
       initiated = await this.client.start(input);
     } catch (error) {
+      if (error instanceof CibaError && error.code === 'cancelled') {
+        throw error;
+      }
       if (
         error instanceof CibaError &&
         (error.code === 'unavailable' || error.code === 'timeout')
@@ -197,6 +200,7 @@ export class CibaService {
     scope: CibaOperationScope,
     grant: CibaApprovedOperation,
     run: (accessToken: string) => Promise<unknown>,
+    signal?: AbortSignal,
   ): Promise<CibaServiceResult> {
     const authorized = this.grants.get(scope.id);
     if (
@@ -231,7 +235,12 @@ export class CibaService {
       );
       this.grants.delete(scope.id);
       return { status: 'completed', operation: await this.view(completed ?? claimed), result };
-    } catch {
+    } catch (error) {
+      if (signal?.aborted || (error instanceof CibaError && error.code === 'cancelled')) {
+        const cancelled = await this.store.cancel(scope, new Date(this.now()));
+        this.grants.delete(scope.id);
+        return { status: 'cancelled', operation: await this.view(cancelled ?? claimed) };
+      }
       const unknown = await this.store.finishExecution(
         scope,
         claimed.version,

@@ -859,6 +859,27 @@ describe('processMCPEnv', () => {
     });
   });
 
+  it('should process nested CIBA URLs only for trusted configuration', () => {
+    const options: MCPOptions = {
+      type: 'streamable-http',
+      url: '${MCP_SERVER_URL}/mcp',
+      oauth: {
+        ciba: {
+          enabled: true,
+          endpoint: '${MCP_SERVER_URL}/ciba',
+          return_to: '${MCP_SERVER_URL}/chat',
+        },
+      },
+    };
+
+    expect(processMCPEnv({ options }).oauth?.ciba).toEqual({
+      enabled: true,
+      endpoint: 'https://mcp.example.com/ciba',
+      return_to: 'https://mcp.example.com/chat',
+    });
+    expect(processMCPEnv({ options, dbSourced: true }).oauth?.ciba).toEqual(options.oauth?.ciba);
+  });
+
   it('should process user placeholders in oauth_headers', () => {
     const user = createTestUser({ id: 'user-123', email: 'test@example.com' });
     const options: MCPOptions = {

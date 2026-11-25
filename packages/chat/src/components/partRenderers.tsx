@@ -384,7 +384,7 @@ const renderDefaultTool: ToolRenderer = ({
     initialProgress={toolCall.progress ?? 0.1}
     isSubmitting={isSubmitting}
     attachments={attachments}
-    auth={toolCall.auth}
+    auth={toolCall.ciba == null ? toolCall.auth : undefined}
     isLast={isLast}
     hideAttachments={hideAttachments}
     onExpand={onToolExpand}

@@ -8,6 +8,7 @@ jest.mock('librechat-data-provider', () => ({
   dataService: {
     cancelMcpCiba: jest.fn().mockResolvedValue({ success: true, status: 'cancelled' }),
   },
+  redactCibaArguments: jest.requireActual('librechat-data-provider').redactCibaArguments,
 }));
 
 jest.mock('@librechat/client', () => {
@@ -72,6 +73,24 @@ describe('CibaApproval', () => {
 
     fireEvent.click(screen.getByText('com_ui_ciba_approve'));
     expect(assignApproval).toHaveBeenCalledWith(operation.approvalUrl);
+  });
+
+  test('redacts secret arguments before rendering them', () => {
+    render(
+      <CibaApproval
+        prompt={{
+          ...prompt,
+          ciba: {
+            ...operation,
+            arguments: { id: 'target-id', password: 'secret-value', confirmation: 'DELETE' },
+          },
+        }}
+      />,
+    );
+    expect(screen.queryByText(/secret-value/)).not.toBeInTheDocument();
+    expect(screen.getByText(/\[redacted\]/)).toBeInTheDocument();
+    expect(screen.getByText(/target-id/)).toBeInTheDocument();
+    expect(screen.getByText(/DELETE/)).toBeInTheDocument();
   });
 
   test('cancels only the exact operation through the owner endpoint', async () => {

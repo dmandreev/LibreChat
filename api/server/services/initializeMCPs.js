@@ -128,6 +128,7 @@ async function initializeMCPs() {
         appConfig?.mcpSettings?.catalogRecovery?.maxDetachedDiscoveries,
       appBindingCodec: createMCPAppBindingCodec(process.env.JWT_SECRET),
       cibaStore: createCibaOperationStore(mongoose),
+      dpopMaxSessions: appConfig?.mcpSettings?.dpop?.maxSessions,
     });
     startMCPAuthorizationFenceRetryWorker(invalidateCachedTools, {
       intervalMs: appConfig?.mcpSettings?.catalogRecovery?.authorizationFenceRetryIntervalMs,

@@ -96,6 +96,8 @@ export interface MCPOAuthFlowMetadata extends FlowMetadata {
   resourceMetadata?: OAuthProtectedResourceMetadata;
   /** Public DPoP binding; private key material remains in the injected session store. */
   dpop?: DpopBinding;
+  /** Encrypted private JWK used only to complete this interactive flow on another replica. */
+  dpopKey?: string;
   authorizationUrl?: string;
   /**
    * Custom headers for OAuth token exchange, persisted at flow initiation for the callback. An

@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { Button } from '@librechat/client';
-import { dataService } from 'librechat-data-provider';
+import { dataService, redactCibaArguments } from 'librechat-data-provider';
 import type { ResponseReviewView } from 'librechat-data-provider';
 import { assignApproval } from './navigation';
 import useDeadline from './useDeadline';
@@ -62,7 +62,7 @@ export default function CibaApproval({ prompt }: { prompt: ResponseReviewView['o
       <div>
         <h4 className="text-sm font-medium">{localize('com_ui_ciba_arguments')}</h4>
         <pre className="bg-surface-secondary overflow-auto rounded-lg p-3 text-sm break-words whitespace-pre-wrap">
-          {JSON.stringify(operation.arguments, null, 2)}
+          {JSON.stringify(redactCibaArguments(operation.arguments), null, 2)}
         </pre>
       </div>
       {failed && <p role="alert">{localize('com_ui_ciba_error')}</p>}

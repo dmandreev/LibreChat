@@ -165,6 +165,7 @@ export namespace Agents {
     auth?: string;
     /** Expiration time */
     expires_at?: number;
+    ciba?: import('./ciba').CibaApprovalView;
     /**
      * When set, this tool call is paused for human review.
      * The presence of this field signals the UI to render approval controls
@@ -455,6 +456,7 @@ export namespace Agents {
     tool_calls?: ToolCallChunk[];
     auth?: string;
     expires_at?: number;
+    ciba?: import('./ciba').CibaApprovalView;
     /** Approval metadata, set when a tool call is paused for human review. */
     approval?: {
       actionId: string;

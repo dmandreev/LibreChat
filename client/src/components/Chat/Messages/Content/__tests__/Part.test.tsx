@@ -36,10 +36,30 @@ jest.mock('@librechat/chat/dist/components/parts/SubagentCall.cjs', () => ({
     <div data-testid="subagent-call" data-tool-call-id={toolCallId} />
   ),
 }));
-jest.mock('../toolCallSlots', () => ({}));
-jest.mock('@librechat/chat/components', () => ({
-  ...jest.requireActual('@librechat/chat/components'),
+jest.mock('~/components/Responses/CibaApproval', () => ({
+  __esModule: true,
+  default: ({ prompt }: { prompt: { ciba: { id: string; tool: string } } }) => (
+    <div data-testid="ciba-approval" data-operation-id={prompt.ciba.id}>
+      {prompt.ciba.tool}
+    </div>
+  ),
 }));
+jest.mock('../toolCallSlots', () => ({}));
+jest.mock('@librechat/chat/components', () => {
+  const actual = jest.requireActual('@librechat/chat/components');
+  return {
+    ...actual,
+    extendPartRenderers: (overrides: Record<string, unknown>) =>
+      actual.extendPartRenderers({
+        ...overrides,
+        defaultTool: ({ toolCall }: { toolCall: { name: string; auth?: string } }) => (
+          <div data-testid="generic-tool-call" data-auth={toolCall.auth ?? ''}>
+            {toolCall.name}
+          </div>
+        ),
+      }),
+  };
+});
 
 const asPart = (part: Record<string, unknown>) => part as unknown as TMessageContentParts;
 
@@ -100,6 +120,27 @@ describe('the app’s part renderers, over the chat package’s', () => {
     unmount();
     draw(call(Tools.web_search, { output: '' }));
     expect(screen.queryByTestId('tool-approval')).not.toBeInTheDocument();
+  });
+
+  it('shows the pending CIBA operation in the chat and retires it with output', () => {
+    const ciba = {
+      id: 'operation',
+      serverName: 'issuerd',
+      state: 'requires_approval',
+      operationId: 'provider-operation',
+      tool: 'users_delete',
+      subject: 'subject',
+      bindingMessage: 'Delete one exact user',
+      arguments: { id: 'target', confirmation: 'DELETE' },
+      approvalUrl: 'https://idp.example.test/approve',
+      expiresAt: Date.now() + 60000,
+    };
+    const { unmount } = draw(call('oauth_mcp_issuerd', { output: undefined, ciba }));
+    expect(screen.getByTestId('ciba-approval')).toHaveAttribute('data-operation-id', 'operation');
+    expect(screen.getByText('users_delete')).toBeInTheDocument();
+    unmount();
+    draw(call('oauth_mcp_issuerd', { ciba }));
+    expect(screen.queryByTestId('ciba-approval')).not.toBeInTheDocument();
   });
 
   it('leaves every other part to the chat package', () => {

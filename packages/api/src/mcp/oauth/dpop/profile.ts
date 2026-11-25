@@ -1,3 +1,4 @@
+import { decryptV2 } from '@librechat/data-schemas';
 import type {
   DpopBinding,
   DpopConfig,
@@ -6,6 +7,7 @@ import type {
   DpopSessionIdentity,
 } from './types';
 import type { DpopSession, DpopSessionStore } from './session';
+import { DpopSession as Session } from './session';
 import { resolveDpopPolicy } from './metadata';
 import { DpopError } from './errors';
 
@@ -63,6 +65,45 @@ export async function requireDpopSession(
     );
   }
   return session;
+}
+
+export async function recoverDpopSession(
+  sessions: DpopSessionStore | undefined,
+  identity: DpopSessionIdentity,
+  binding: DpopBinding | undefined,
+  encryptedKey?: string,
+): Promise<DpopSession | undefined> {
+  try {
+    return await requireDpopSession(sessions, identity, binding);
+  } catch (error) {
+    if (
+      !(error instanceof DpopError) ||
+      error.code !== 'session_lost' ||
+      !binding ||
+      !encryptedKey
+    ) {
+      throw error;
+    }
+    try {
+      const session = Session.fromPrivateJwk(await decryptV2(encryptedKey));
+      if (session.thumbprint !== binding.thumbprint) {
+        throw new DpopError(
+          'session_lost',
+          'The recovered DPoP key does not match the authorization binding',
+        );
+      }
+      await sessions?.adopt({ ...identity, algorithm: binding.algorithm }, session);
+      return session;
+    } catch (recoveryError) {
+      if (recoveryError instanceof DpopError) {
+        throw recoveryError;
+      }
+      throw new DpopError(
+        'session_lost',
+        'The DPoP key for this authorization cannot be restored; interactive reauthentication is required',
+      );
+    }
+  }
 }
 
 export function storedDpopBinding(metadata?: Record<string, unknown>): DpopBinding | undefined {

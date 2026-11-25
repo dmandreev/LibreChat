@@ -5206,6 +5206,12 @@ export const configSchema = z.object({
     .object({
       allowedDomains: z.array(z.string()).optional(),
       allowedAddresses: allowedAddressesSchema,
+      dpop: z
+        .object({
+          /** Process-local upper bound for ephemeral DPoP sessions; active keys win over idle ones. */
+          maxSessions: z.number().int().positive().max(10_000).optional(),
+        })
+        .optional(),
       /** How long a failed OAuth reconnection is remembered before its attempt count resets.
        * Defaults to 24 hours. */
       oauthFailureRetentionMs: z

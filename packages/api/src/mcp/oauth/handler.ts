@@ -1,5 +1,5 @@
 import { randomBytes } from 'crypto';
-import { logger } from '@librechat/data-schemas';
+import { encryptV2, logger } from '@librechat/data-schemas';
 import { OAuthMetadataSchema } from '@modelcontextprotocol/sdk/shared/auth.js';
 import { TokenExchangeMethodEnum, type MCPOptions } from 'librechat-data-provider';
 import {
@@ -32,7 +32,7 @@ import {
   assertDpopTokenType,
   createDpopBinding,
   createDpopFetch,
-  requireDpopSession,
+  recoverDpopSession,
   storedDpopBinding,
   DpopError,
 } from './dpop';
@@ -550,19 +550,24 @@ export class MCPOAuthHandler {
     if (!flow.clientInfo?.client_id) {
       throw new DpopError('session_lost', 'OAuth client registration is incomplete');
     }
+    const identity = {
+      tenantId: flow.tenantId,
+      userId: flow.userId,
+      serverName: flow.serverName,
+      clientId: flow.clientInfo.client_id,
+      algorithm: config?.dpop?.alg,
+    };
     flow.dpop = await createDpopBinding({
       sessions,
-      identity: {
-        tenantId: flow.tenantId,
-        userId: flow.userId,
-        serverName: flow.serverName,
-        clientId: flow.clientInfo.client_id,
-        algorithm: config?.dpop?.alg,
-      },
+      identity,
       config,
       serverMetadata: flow.metadata,
       resourceMetadata: flow.resourceMetadata,
     });
+    const session = await recoverDpopSession(sessions, identity, flow.dpop);
+    if (session) {
+      flow.dpopKey = await encryptV2(session.exportPrivateJwk());
+    }
   }
 
   /**
@@ -1371,7 +1376,7 @@ export class MCPOAuthHandler {
       if (!metadata.metadata || !metadata.clientInfo || !metadata.codeVerifier) {
         throw new Error('Invalid flow metadata');
       }
-      const dpopSession = await requireDpopSession(
+      const dpopSession = await recoverDpopSession(
         dpopSessions,
         {
           tenantId: metadata.tenantId,
@@ -1381,6 +1386,7 @@ export class MCPOAuthHandler {
           algorithm: metadata.dpop?.algorithm,
         },
         metadata.dpop,
+        metadata.dpopKey,
       );
 
       let resource: URL | undefined;

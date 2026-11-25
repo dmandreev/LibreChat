@@ -7,6 +7,7 @@ import { getFreePort, trackSockets } from '../../../__tests__/helpers/oauthTestS
 import { CibaService } from '../service';
 import { DpopSession } from '../../dpop';
 import { CibaClient } from '../client';
+import { CibaError } from '../errors';
 
 jest.mock('@librechat/data-schemas', () => {
   process.env.CREDS_KEY = '0'.repeat(64);
@@ -311,6 +312,49 @@ describe('CIBA service against a mock authorization server', () => {
       status: 'cancelled',
     });
     expect(tokenRequests).toBe(0);
+  });
+
+  it('cancels start, polling and execution with the caller signal', async () => {
+    const controller = new AbortController();
+    const scoped = new CibaService({
+      store,
+      client: new CibaClient({
+        clientId: 'client',
+        clientSecret: 'secret',
+        dpopSession: await DpopSession.create(),
+        requestTimeoutMs: 1000,
+        signal: controller.signal,
+      }),
+      now: () => now,
+    });
+    controller.abort();
+    await expect(scoped.start(operation('cancel-start'))).rejects.toMatchObject({
+      code: 'cancelled',
+    });
+    expect(cibaRequests).toBe(0);
+
+    const started = await service.start(operation('cancel-poll'));
+    controller.abort();
+    await expect(scoped.poll(scope(started.operation!.id))).rejects.toMatchObject({
+      code: 'cancelled',
+    });
+    expect(tokenRequests).toBe(0);
+
+    const grant = await approved('cancel-execute');
+    const executing = new AbortController();
+    await expect(
+      service.execute(
+        scope(grant.id),
+        grant,
+        async () => {
+          executing.abort();
+          throw new CibaError('cancelled');
+        },
+        executing.signal,
+      ),
+    ).resolves.toMatchObject({ status: 'cancelled' });
+    expect(effects).toBe(0);
+    expect(await store.get(scope(grant.id))).toMatchObject({ state: 'cancelled' });
   });
 
   it('keeps transport unavailability separate from an unknown execution result', async () => {

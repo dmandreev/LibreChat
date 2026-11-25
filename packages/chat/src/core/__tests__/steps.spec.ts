@@ -118,7 +118,12 @@ describe('steps', () => {
           type: ToolCallTypes.TOOL_CALL,
         },
       ]);
-    const publish = (message: TMessage, step: Agents.RunStep, id: string) => {
+    const publish = (
+      message: TMessage,
+      step: Agents.RunStep,
+      id: string,
+      ciba?: Agents.CibaApprovalView,
+    ) => {
       const opened = applyToolCallsStep(message, step, 0).message;
       return applyToolCallDelta(
         opened,
@@ -130,6 +135,7 @@ describe('steps', () => {
             tool_calls: [{ id, args: '' } as Agents.ToolCallChunk],
             auth: `https://auth.example/${id}`,
             expires_at: Date.now() + 60_000,
+            ...(ciba && { ciba }),
           },
         },
         id,
@@ -163,6 +169,26 @@ describe('steps', () => {
         auth: 'https://auth.example/oauth:a',
       });
       expect(message.content).toEqual(prefix);
+    });
+
+    it('carries exact-operation approval metadata on the paused tool call', () => {
+      const ciba: Agents.CibaApprovalView = {
+        id: 'operation',
+        serverName: 'issuerd',
+        state: 'requires_approval',
+        operationId: 'provider-operation',
+        tool: 'users_delete',
+        subject: 'subject',
+        bindingMessage: 'Delete one exact user',
+        arguments: { id: 'target', confirmation: 'DELETE' },
+        approvalUrl: 'https://auth.example/ciba',
+        expiresAt: Date.now() + 60_000,
+      };
+      const result = publish(createResponse(), prompt('ciba'), 'ciba', ciba);
+      expect(toolCallAt(result, 0)).toMatchObject({
+        auth: 'https://auth.example/ciba',
+        ciba,
+      });
     });
 
     it('retains parallel active prompts through native progress and retires only the completed identity', () => {

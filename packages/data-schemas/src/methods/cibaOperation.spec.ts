@@ -93,9 +93,17 @@ describe('CIBA operation store', () => {
       ok: false,
       error: { code: 'duplicate' },
     });
-    await expect(
-      store.create({ ...input(), payload: { access_token: 'must-not-persist' } }),
-    ).resolves.toEqual({ ok: false, error: { code: 'secret_payload' } });
+    for (const payload of [
+      { access_token: 'must-not-persist' },
+      { password: 'must-not-persist' },
+      { clientSecret: 'must-not-persist' },
+      { nested: { privateKey: 'must-not-persist' } },
+    ]) {
+      await expect(store.create({ ...input(), payload })).resolves.toEqual({
+        ok: false,
+        error: { code: 'secret_payload' },
+      });
+    }
   });
 
   it('allows one polling claimant and one exact execution across replicas', async () => {

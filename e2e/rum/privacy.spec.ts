@@ -150,6 +150,24 @@ for (const mode of ['proxy', 'direct'] as const) {
           responseBody: JSON.stringify({ text: 'normal-chat-response' }),
           credential: false,
         },
+        {
+          path: '/api/agents/chat/ciba',
+          method: 'POST',
+          requestBody: JSON.stringify({
+            ciba: {
+              operationId: 'provider-operation',
+              arguments: { id: 'target', password: secret, confirmation: 'DELETE' },
+            },
+          }),
+          responseBody: JSON.stringify({
+            ciba: {
+              operationId: 'provider-operation',
+              arguments: { id: 'target', password: secret, confirmation: 'DELETE' },
+            },
+          }),
+          credential: false,
+          redactCiba: true,
+        },
       ];
       const requests: { path: string; method: string; body: string | null }[] = [];
       await page.route(`http://librechat.test${base}/api/**`, async (route) => {
@@ -239,6 +257,17 @@ for (const mode of ['proxy', 'direct'] as const) {
             expect(Object.keys(attributes)).not.toContain('http.request.body');
             expect(Object.keys(attributes)).not.toContain('http.response.body');
             expect(JSON.stringify(span)).not.toContain(secret);
+          } else if (scenario.redactCiba) {
+            expect(attributes['http.request.body'].stringValue).not.toContain(secret);
+            expect(attributes['http.request.body'].stringValue).not.toContain('provider-operation');
+            expect(attributes['http.request.body'].stringValue).toContain('[redacted]');
+            if (attributes.component.stringValue !== 'fetch' || attributes['http.response.body']) {
+              expect(attributes['http.response.body'].stringValue).not.toContain(secret);
+              expect(attributes['http.response.body'].stringValue).not.toContain(
+                'provider-operation',
+              );
+              expect(attributes['http.response.body'].stringValue).toContain('[redacted]');
+            }
           } else {
             expect(attributes['http.request.body'].stringValue).toBe(scenario.requestBody);
             // Fetch reads response bodies asynchronously; some SDK spans end before that read completes.

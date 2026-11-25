@@ -218,6 +218,7 @@ export function oauthPromptSteps(prompt: Agents.PendingMCPOAuthPrompt): StepEven
           tool_calls: [toolCallDelta],
           auth: prompt.authURL,
           expires_at: prompt.expiresAt,
+          ...(prompt.ciba && { ciba: prompt.ciba }),
         },
       },
     },

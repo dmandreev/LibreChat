@@ -4,6 +4,7 @@ export type CibaErrorCode =
   | 'access_denied'
   | 'expired_token'
   | 'invalid_grant'
+  | 'cancelled'
   | 'invalid_response'
   | 'not_found'
   | 'conflict'
