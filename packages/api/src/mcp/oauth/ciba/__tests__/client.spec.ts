@@ -114,6 +114,25 @@ describe('CIBA client boundaries', () => {
     });
   });
 
+  it('accepts a URL-encoded approval URL template placeholder', async () => {
+    const fetchFn = jest.fn(
+      async (_url: string | URL, _init?: RequestInit) =>
+        new Response(JSON.stringify({ auth_req_id: 'request', expires_in: 300 }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+    );
+    const client = new CibaClient({ clientId: 'client', clientSecret: 'secret', fetchFn });
+    await expect(
+      client.start({
+        ...startInput,
+        approvalUrlTemplate: 'https://approval.example/approve?auth_req_id=%7Bauth_req_id%7D',
+      }),
+    ).resolves.toMatchObject({
+      approvalUrl: 'https://approval.example/approve?auth_req_id=request',
+    });
+  });
+
   it('prefers the IdP-provided approval_url over the configured template', async () => {
     const fetchFn = jest.fn(
       async (_url: string | URL, _init?: RequestInit) =>

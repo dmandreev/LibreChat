@@ -109,7 +109,7 @@ export class CibaClient {
       approvalUrl = response.approval_url;
     } else if (input.approvalUrlTemplate) {
       approvalUrl = input.approvalUrlTemplate.replace(
-        '{auth_req_id}',
+        /\{auth_req_id\}|%7Bauth_req_id%7D/i,
         encodeURIComponent(response.auth_req_id),
       );
     }
