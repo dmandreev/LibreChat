@@ -2534,7 +2534,10 @@ Please follow these instructions when using tools from the respective MCP server
       let result = await service.poll(scope);
       while (['requires_approval', 'pending', 'unavailable'].includes(result.status)) {
         await this.waitForCibaPoll(
-          Math.max(5000, config.oauth?.ciba?.pollIntervalMs ?? 5000),
+          Math.max(
+            5000,
+            result.operation?.pollIntervalMs ?? config.oauth?.ciba?.pollIntervalMs ?? 5000,
+          ),
           signal,
         );
         result = await service.poll(scope);

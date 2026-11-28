@@ -72,6 +72,7 @@ export interface CibaOperationView {
   bindingMessage: string;
   arguments: unknown;
   approvalUrl?: string;
+  pollIntervalMs: number;
   expiresAt: Date;
 }
 

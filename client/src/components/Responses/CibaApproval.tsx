@@ -13,7 +13,8 @@ export default function CibaApproval({ prompt }: { prompt: ResponseReviewView['o
   const [failed, setFailed] = useState(false);
   const operation = prompt.ciba!;
   const expired = useDeadline(prompt.expiresAt);
-  const enabled = !cancelled && !cancelling && !expired;
+  const pending = operation.state === 'requires_approval' || operation.state === 'pending';
+  const enabled = pending && !cancelled && !cancelling && !expired;
 
   const cancel = async () => {
     if (!enabled) return;
@@ -34,6 +35,9 @@ export default function CibaApproval({ prompt }: { prompt: ResponseReviewView['o
 
   if (cancelled) {
     return <p role="status">{localize('com_ui_ciba_cancelled')}</p>;
+  }
+  if (!pending) {
+    return null;
   }
 
   return (

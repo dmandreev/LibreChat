@@ -357,6 +357,17 @@ describe('CIBA service against a mock authorization server', () => {
     expect(await store.get(scope(grant.id))).toMatchObject({ state: 'cancelled' });
   });
 
+  it('does not report completion when cancellation wins the execution race', async () => {
+    const grant = await approved('cancel-during-execution');
+    await expect(
+      service.execute(scope(grant.id), grant, async () => {
+        await service.cancel(scope(grant.id));
+        return { deleted: true };
+      }),
+    ).resolves.toMatchObject({ status: 'cancelled' });
+    expect(await store.get(scope(grant.id))).toMatchObject({ state: 'cancelled' });
+  });
+
   it('keeps transport unavailability separate from an unknown execution result', async () => {
     const started = await service.start(operation('unavailable'));
     state = 'unavailable';

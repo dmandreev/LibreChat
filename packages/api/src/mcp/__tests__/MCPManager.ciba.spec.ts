@@ -2,7 +2,7 @@ import { createServer } from 'http';
 import type { CibaOperationStore } from '@librechat/data-schemas';
 import type { IUser } from '@librechat/data-schemas';
 import type { AddressInfo } from 'net';
-import type { CibaStartOperation } from '../oauth/ciba';
+import type { CibaOperationView, CibaStartOperation } from '../oauth/ciba';
 import type * as t from '../types';
 import { CibaService, IssuerdStepUpRequiredError } from '../oauth/ciba';
 import { MCPServersRegistry } from '../registry/MCPServersRegistry';
@@ -159,5 +159,101 @@ describe('MCPManager CIBA request policy', () => {
       }),
     ).rejects.toMatchObject({ code: 'unknown' });
     expect(started).toHaveBeenCalledWith(expect.objectContaining({ approvalTimeoutMs: 1000 }));
+  });
+
+  it('applies the provider slow_down interval to the next poll', async () => {
+    allow(null);
+    const operation: CibaOperationView = {
+      id: 'operation',
+      serverName: 'test',
+      state: 'requires_approval',
+      operationId: 'operation',
+      tool: 'users_delete',
+      subject: 'subject',
+      bindingMessage: 'Delete',
+      arguments: {},
+      approvalUrl: 'https://as.example.test/ext/ciba/approval',
+      pollIntervalMs: 10000,
+      expiresAt: new Date(Date.now() + 300000),
+    };
+    jest.spyOn(CibaService.prototype, 'start').mockResolvedValue({
+      status: 'requires_approval',
+      operation,
+    });
+    jest
+      .spyOn(CibaService.prototype, 'poll')
+      .mockResolvedValueOnce({
+        status: 'pending',
+        operation: { ...operation, state: 'pending' as const },
+      })
+      .mockResolvedValueOnce({
+        status: 'approved',
+        operation: { ...operation, state: 'approved' as const },
+        grant: {
+          accessToken: 'grant',
+          tokenType: 'DPoP',
+          scope: 'openid mcp:step_up',
+          expiresIn: 120,
+          id: operation.id,
+          operationId: operation.operationId,
+          subject: operation.subject,
+          arguments: operation.arguments,
+          resource: 'https://mcp.example.test/mcp',
+          cibaEndpoint: 'https://as.example.test/ext/ciba/auth',
+        },
+      });
+    jest.spyOn(CibaService.prototype, 'execute').mockResolvedValue({
+      status: 'completed',
+      operation: { ...operation, state: 'completed' as const },
+      result: { deleted: true },
+    });
+    const wait = jest
+      .spyOn(
+        manager as unknown as {
+          waitForCibaPoll(ms: number, signal?: AbortSignal): Promise<void>;
+        },
+        'waitForCibaPoll',
+      )
+      .mockResolvedValue(undefined);
+    const token = `header.${Buffer.from(JSON.stringify({ sub: 'subject' })).toString('base64url')}.signature`;
+    const connection = {
+      getOAuthAccessToken: () => token,
+      getDpopSession: () => undefined,
+      setStepUpPending: jest.fn(),
+      setAuthorizationHeader: jest.fn(),
+    };
+    const user = { id: 'user', username: 'user', openidId: 'subject', role: 'USER' } as IUser;
+    const error = new IssuerdStepUpRequiredError({
+      operationId: 'operation',
+      bindingMessage: 'Delete',
+      backchannelAuthenticationEndpoint: 'https://as.example.test/ext/ciba/auth',
+      resource: 'https://mcp.example.test/mcp',
+      expiresIn: 300,
+    });
+    await (
+      manager as unknown as {
+        handleStepUp(input: Record<string, unknown>): Promise<unknown>;
+      }
+    ).handleStepUp({
+      error,
+      connection,
+      config: {
+        type: 'streamable-http',
+        url: 'https://mcp.example.test/mcp',
+        oauth: {
+          client_id: 'client',
+          authorization_url: 'https://as.example.test/auth',
+          token_url: 'https://as.example.test/token',
+          ciba: { enabled: true, pollIntervalMs: 5000 },
+        },
+      },
+      user,
+      serverName: 'test',
+      toolName: 'users_delete',
+      toolArguments: {},
+      requestTool: jest.fn(),
+      oauthStart: jest.fn(),
+    });
+    expect(wait).toHaveBeenCalledWith(10000, undefined);
   });
 });

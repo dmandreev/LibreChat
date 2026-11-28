@@ -52,6 +52,29 @@ describe('OAuth claim-scoped profiles', () => {
     );
   });
 
+  it('does not elevate a broader configured fallback beyond the common mapped scopes', () => {
+    const broad = { ...oauth, scope: 'openid mcp:read mcp:write' };
+    expect(resolveOAuthScope(broad, user('opaque'))).toBe('openid mcp:read');
+    expect(
+      resolveOAuthScope(
+        broad,
+        user(token({ realm_access: { roles: ['unrelated-role'] }, exp: 4102444800 })),
+      ),
+    ).toBe('openid mcp:read');
+    expect(
+      resolveOAuthScope(
+        {
+          ...broad,
+          scope_claims: {
+            ...broad.scope_claims,
+            mapping: { reader: 'openid mcp:read', writer: 'openid mcp:write' },
+          },
+        },
+        user('opaque'),
+      ),
+    ).toBe('openid');
+  });
+
   it('preserves ordinary scope selection when claim mapping is absent', () => {
     expect(resolveOAuthScope({ scope: 'openid profile' }, user('opaque'))).toBe('openid profile');
   });

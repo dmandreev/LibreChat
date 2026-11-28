@@ -25,15 +25,32 @@ function claim(claims: Record<string, unknown>, path: string): unknown {
   return value;
 }
 
+function scopeSet(value?: string): Set<string> {
+  return new Set((value ?? '').split(/\s+/).filter(Boolean));
+}
+
+function intersect(left: Set<string>, right: Set<string>): Set<string> {
+  return new Set([...left].filter((scope) => right.has(scope)));
+}
+
+function fallbackScopes(oauth: MCPOptions['oauth']): string | undefined {
+  const configured = scopeSet(oauth?.scope);
+  const mappings = Object.values(oauth?.scope_claims?.mapping ?? {}).map(scopeSet);
+  if (!mappings.length) return undefined;
+  const common = mappings.slice(1).reduce(intersect, mappings[0]);
+  const scopes = intersect(configured, common);
+  return scopes.size > 0 ? [...scopes].join(' ') : undefined;
+}
+
 export function resolveOAuthScope(oauth: MCPOptions['oauth'], user?: IUser): string | undefined {
   const mapping = oauth?.scope_claims;
   if (!mapping) return oauth?.scope;
   const tokens = user?.federatedTokens ?? user?.openidTokens;
   const token = mapping.source === 'id_token' ? tokens?.id_token : tokens?.access_token;
   const payload = claims(token);
-  if (!payload) return oauth?.scope;
+  if (!payload) return fallbackScopes(oauth);
   const roles = claim(payload, mapping.claim);
-  if (!Array.isArray(roles)) return oauth?.scope;
+  if (!Array.isArray(roles)) return fallbackScopes(oauth);
   const scopes = new Set<string>();
   for (const role of roles) {
     if (typeof role !== 'string') continue;
@@ -44,5 +61,5 @@ export function resolveOAuthScope(oauth: MCPOptions['oauth'], user?: IUser): str
       if (scope) scopes.add(scope);
     }
   }
-  return scopes.size > 0 ? [...scopes].join(' ') : oauth?.scope;
+  return scopes.size > 0 ? [...scopes].join(' ') : fallbackScopes(oauth);
 }

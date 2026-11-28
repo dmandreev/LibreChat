@@ -233,8 +233,15 @@ export class CibaService {
         'completed',
         new Date(this.now()),
       );
+      if (!completed) {
+        const current = await this.store.get(scope, new Date(this.now()));
+        this.grants.delete(scope.id);
+        return current
+          ? this.existing(current)
+          : { status: 'unknown', operation: await this.view(claimed) };
+      }
       this.grants.delete(scope.id);
-      return { status: 'completed', operation: await this.view(completed ?? claimed), result };
+      return { status: 'completed', operation: await this.view(completed), result };
     } catch (error) {
       if (signal?.aborted || (error instanceof CibaError && error.code === 'cancelled')) {
         const cancelled = await this.store.cancel(scope, new Date(this.now()));
@@ -312,6 +319,7 @@ export class CibaService {
       bindingMessage: operation.bindingMessage,
       arguments: payload.arguments,
       ...(payload.approvalUrl && { approvalUrl: payload.approvalUrl }),
+      pollIntervalMs: operation.pollIntervalMs,
       expiresAt: operation.expiresAt,
     };
   }

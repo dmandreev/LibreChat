@@ -105,4 +105,18 @@ describe('CibaApproval', () => {
     );
     expect(screen.getByText('com_ui_ciba_cancelled')).toBeInTheDocument();
   });
+
+  test.each([
+    'approved',
+    'executing',
+    'denied',
+    'expired',
+    'completed',
+    'unknown',
+    'cancelled',
+  ] as const)('does not offer approval actions after the operation reached %s', (state) => {
+    render(<CibaApproval prompt={{ ...prompt, ciba: { ...operation, state } }} />);
+    expect(screen.queryByText('com_ui_ciba_approve')).not.toBeInTheDocument();
+    expect(screen.queryByText('com_ui_ciba_cancel')).not.toBeInTheDocument();
+  });
 });

@@ -66,7 +66,18 @@ export class CibaClient {
       resource: input.resource,
     });
     for (const [key, value] of Object.entries(input.parameters ?? {})) {
-      if (['client_id', 'client_secret', 'grant_type', 'auth_req_id'].includes(key)) {
+      if (
+        [
+          'client_id',
+          'client_secret',
+          'grant_type',
+          'auth_req_id',
+          'scope',
+          'resource',
+          'login_hint',
+          'binding_message',
+        ].includes(key)
+      ) {
         throw new CibaError('invalid_response', `CIBA parameter ${key} is reserved`);
       }
       body.set(key, value);

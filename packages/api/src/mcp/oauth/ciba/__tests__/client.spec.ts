@@ -67,6 +67,18 @@ describe('CIBA client boundaries', () => {
     expect(fetchFn).not.toHaveBeenCalled();
   });
 
+  it.each(['scope', 'resource', 'login_hint', 'binding_message'])(
+    'rejects an overridden exact-operation parameter: %s',
+    async (key) => {
+      const fetchFn = jest.fn();
+      const client = new CibaClient({ clientId: 'client', fetchFn });
+      await expect(
+        client.start({ ...startInput, parameters: { [key]: 'forged' } }),
+      ).rejects.toMatchObject({ code: 'invalid_response' });
+      expect(fetchFn).not.toHaveBeenCalled();
+    },
+  );
+
   it('uses client_secret_basic and the five-second default interval', async () => {
     const fetchFn = jest.fn(
       async (_url: string | URL, _init?: RequestInit) =>
