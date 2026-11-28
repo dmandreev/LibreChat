@@ -99,6 +99,42 @@ describe('CIBA client boundaries', () => {
     expect(String(init?.body)).not.toContain('client_id=');
   });
 
+  it('renders the approval URL template only when the IdP omits approval_url', async () => {
+    const fetchFn = jest.fn(
+      async (_url: string | URL, _init?: RequestInit) =>
+        new Response(JSON.stringify({ auth_req_id: 'request', expires_in: 300 }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+    );
+    const client = new CibaClient({ clientId: 'client', clientSecret: 'secret', fetchFn });
+    const approvalUrlTemplate = 'https://approval.example/approve?auth_req_id={auth_req_id}';
+    await expect(client.start({ ...startInput, approvalUrlTemplate })).resolves.toMatchObject({
+      approvalUrl: 'https://approval.example/approve?auth_req_id=request',
+    });
+  });
+
+  it('prefers the IdP-provided approval_url over the configured template', async () => {
+    const fetchFn = jest.fn(
+      async (_url: string | URL, _init?: RequestInit) =>
+        new Response(
+          JSON.stringify({
+            auth_req_id: 'request',
+            expires_in: 300,
+            approval_url: 'https://idp.example/approve',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+    );
+    const client = new CibaClient({ clientId: 'client', clientSecret: 'secret', fetchFn });
+    await expect(
+      client.start({
+        ...startInput,
+        approvalUrlTemplate: 'https://approval.example/approve?auth_req_id={auth_req_id}',
+      }),
+    ).resolves.toMatchObject({ approvalUrl: 'https://idp.example/approve' });
+  });
+
   it('supports provider-specific form authentication only for initiation', async () => {
     const fetchFn = jest.fn(
       async (_url: string | URL, _init?: RequestInit) =>

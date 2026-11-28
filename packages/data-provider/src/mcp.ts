@@ -187,6 +187,12 @@ const OAuthOptionsBaseSchema = z.object({
         .transform((value) => extractEnvVariable(value))
         .pipe(z.string().url())
         .optional(),
+      /** Fallback approval URL template for IdPs without `approval_url` in the
+       *  CIBA initiation response; `{auth_req_id}` is replaced per request. */
+      approvalUrlTemplate: z
+        .string()
+        .transform((value) => extractEnvVariable(value))
+        .optional(),
     })
     .optional(),
   /** OAuth revocation endpoint (optional - can be auto-discovered) */

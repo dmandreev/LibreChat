@@ -104,9 +104,18 @@ export class CibaClient {
       response.interval > 0
         ? response.interval
         : 5;
+    let approvalUrl: string | undefined;
+    if (typeof response.approval_url === 'string') {
+      approvalUrl = response.approval_url;
+    } else if (input.approvalUrlTemplate) {
+      approvalUrl = input.approvalUrlTemplate.replace(
+        '{auth_req_id}',
+        encodeURIComponent(response.auth_req_id),
+      );
+    }
     return {
       authReqId: response.auth_req_id,
-      ...(typeof response.approval_url === 'string' && { approvalUrl: response.approval_url }),
+      ...(approvalUrl ? { approvalUrl } : {}),
       intervalMs: Math.max(5, interval) * 1000,
       expiresIn: Number(response.expires_in),
     };

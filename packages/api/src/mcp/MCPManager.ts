@@ -2494,6 +2494,7 @@ Please follow these instructions when using tools from the respective MCP server
         config.oauth.ciba.maxGrantSeconds ?? ISSUERD_MAX_GRANT_SECONDS,
       ),
       startAuthMethod: 'client_secret_post',
+      approvalUrlTemplate: config.oauth.ciba.approvalUrlTemplate,
       cibaEndpoint: challenge.backchannelAuthenticationEndpoint,
       tokenEndpoint: config.oauth.token_url!,
       scope: ISSUERD_STEP_UP_SCOPE,

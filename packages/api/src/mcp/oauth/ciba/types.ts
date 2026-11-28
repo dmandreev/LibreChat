@@ -28,6 +28,9 @@ export interface CibaStartInput {
   resource: string;
   parameters?: Record<string, string>;
   startAuthMethod?: CibaClientConfig['tokenEndpointAuthMethod'];
+  /** Fallback when the IdP does not return `approval_url`: rendered with the
+   *  `{auth_req_id}` placeholder replaced by the issued request id. */
+  approvalUrlTemplate?: string;
 }
 
 export interface CibaStartResult {
