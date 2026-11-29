@@ -108,7 +108,7 @@ export class CibaClient {
       await this.register(input, response.auth_req_id);
     }
     let approvalUrl: string | undefined;
-    if (typeof response.approval_url === 'string') {
+    if (typeof response.approval_url === 'string' && response.approval_url) {
       approvalUrl = response.approval_url;
     } else if (input.approvalUrlTemplate) {
       approvalUrl = input.approvalUrlTemplate.replace(
