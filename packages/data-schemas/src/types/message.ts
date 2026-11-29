@@ -95,11 +95,13 @@ export interface IMessage extends Document {
   /** True when the complete stored row came from outside the model. */
   isUserSubmitted?: boolean;
   /** JSON pointers to caller-authored fields in an otherwise mixed model response. */
+  artifactRevisions?: Record<string, number>;
   userSubmittedPaths?: string[];
   /** Exact HITL message fields stored at caller-authored paths in a mixed response. */
   userSubmittedMessageFieldPaths?: UserSubmittedMessageFieldPath[];
   isTemporary?: boolean;
   unfinished?: boolean;
+  snapshotOwner?: { streamId: string; createdAt: number; version: number };
   error?: boolean;
   finish_reason?: string;
   feedback?: {

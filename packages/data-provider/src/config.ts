@@ -191,8 +191,10 @@ export const DEPLOYMENT_ONLY_CONFIG_PATHS: Readonly<Record<string, DeploymentOnl
   'telemetry.rum': 'operator',
   clientLimits: 'operator',
   rateLimits: 'operator',
+  twoFactor: 'operator',
   cloudfront: 'operator',
   permissions: 'operator',
+  audit: 'operator',
   openapi: 'operator',
   conversationList: 'operator',
   skillDeletion: 'startup',
@@ -3090,6 +3092,7 @@ const ttsSchema = z.object({
   allowedAddresses: allowedAddressesSchema,
   /** Longest text one request may synthesize; each 1,000 characters is a separate paid call. */
   maxInputChars: z.number().int().positive().optional(),
+  cacheMaxEntries: z.number().int().nonnegative().safe().optional(),
   openai: ttsOpenaiSchema.optional(),
   azureOpenAI: ttsAzureOpenAISchema.optional(),
   elevenlabs: ttsElevenLabsSchema.optional(),
@@ -4416,8 +4419,7 @@ export enum SafeSearchTypes {
 /**
  * Normalizes a SearXNG engine list into the comma-separated form the API expects.
  * Accepts the YAML list or comma-separated string an operator may write, and is
- * applied both at the schema boundary and when loading the runtime config, since
- * `loadCustomConfig` returns the raw YAML object rather than the parsed result.
+ * shared by schema validation and callers that load web search directly from raw input.
  */
 export function normalizeSearxngEngines(engines?: string | string[]): string | undefined {
   if (engines == null) {
@@ -4962,6 +4964,7 @@ export type TChatProjectsConfig = z.infer<typeof chatProjectsConfigSchema>;
 export const permissionWriteAttemptsSchema = z.number().int().min(1).max(100).default(3);
 
 /** How long a holder keeps the per-resource permission lease without renewing it. */
+export const DEFAULT_ROLE_RENAME_LEASE_TTL_MS = 60_000;
 export const permissionLeaseTtlSchema = z.number().int().min(1000).max(600000).default(30000);
 
 /** How long a permission update waits for a contended per-resource lease before answering 409. */
@@ -5044,16 +5047,45 @@ export const persistenceConfigSchema = z
 export const DEFAULT_CONFIG_CACHE_MAX_BYTES = 16 * 1024 * 1024;
 export const DEFAULT_CONFIG_CACHE_MAX_ENTRIES = 1000;
 
+export const defaultTwoFactorLifetimes = {
+  setupTtlSeconds: 600,
+  acknowledgementTtlSeconds: 300,
+  finalizationTtlSeconds: 300,
+  loginChallengeTtlSeconds: 300,
+} as const;
+
+const tokenLifetimeSeconds = z.number().int().positive().safe();
+
 export const configSchema = z.object({
   persistence: persistenceConfigSchema,
   version: z.string(),
   telemetry: telemetrySchema.optional(),
   clientLimits: clientLimitsSchema.optional(),
+  twoFactor: z
+    .object({
+      setupTtlSeconds: tokenLifetimeSeconds.default(defaultTwoFactorLifetimes.setupTtlSeconds),
+      acknowledgementTtlSeconds: tokenLifetimeSeconds.default(
+        defaultTwoFactorLifetimes.acknowledgementTtlSeconds,
+      ),
+      finalizationTtlSeconds: tokenLifetimeSeconds.default(
+        defaultTwoFactorLifetimes.finalizationTtlSeconds,
+      ),
+      loginChallengeTtlSeconds: tokenLifetimeSeconds.default(
+        defaultTwoFactorLifetimes.loginChallengeTtlSeconds,
+      ),
+    })
+    .default(defaultTwoFactorLifetimes),
+  audit: z.object({ failClosed: z.boolean().optional() }).optional(),
   permissions: z
     .object({
       maxWriteAttempts: permissionWriteAttemptsSchema,
       leaseTtlMs: permissionLeaseTtlSchema,
+      roleRenameLeaseTtlMs: permissionLeaseTtlSchema
+        .removeDefault()
+        .default(DEFAULT_ROLE_RENAME_LEASE_TTL_MS),
       leaseWaitMs: permissionLeaseWaitSchema,
+      leasePollMs: z.number().int().min(1).max(60000).default(50),
+      leaseIndexBuildWaitMs: z.number().int().min(1).max(60000).default(2000),
     })
     .optional(),
   cache: z.boolean().default(true),
@@ -5280,6 +5312,12 @@ export const configSchema = z.object({
     .optional(),
   interface: interfaceSchema,
   turnstile: turnstileSchema.optional(),
+  /** Maximum days a file may be restored from Trash. Earlier file expiry takes precedence. */
+  fileTrashWriteConcurrency: z.number().int().min(1).max(1000).default(4),
+  fileTrashPurgeLeaseHours: z.number().int().min(1).max(24).default(24),
+  fileTrashPurgeIntervalHours: z.number().int().min(1).max(24).default(24),
+  fileTrashBatchSize: z.number().int().min(1).max(1000).default(100),
+  fileTrashRetentionDays: z.number().int().min(1).max(3650).default(30),
   /** Maximum rows an explicitly limited GET /files request may return. */
   fileListLimit: z.number().int().positive().default(100),
   fileStrategy: fileStorageSchema.default(FileSources.local),
@@ -5417,8 +5455,7 @@ export type TCustomConfig = DeepPartial<z.infer<typeof configSchema>>;
 /**
  * Shape of the `webSearch` block as written in `librechat.yaml`, where
  * `searxngSearchOptions.engines` may still be the YAML list or untrimmed string an
- * operator wrote. `loadCustomConfig` returns the raw YAML object rather than the
- * parsed result, so the runtime loader receives this shape, not the parsed one.
+ * operator wrote. Direct callers of the web search loader also accept this form.
  */
 export type TWebSearchConfigInput = Omit<
   NonNullable<TCustomConfig['webSearch']>,
@@ -5635,6 +5672,7 @@ export const defaultModels = {
   ],
   [EModelEndpoint.google]: [
     // Gemini 4 Models
+    'gemini-4-neon',
     'gemini-4-hydrogen',
     'gemini-4-argon',
     // Gemini 3.8 Models

@@ -509,6 +509,13 @@ interface:
 #   enabled: true
 #   tokenTTLSeconds: 900
 
+# Two-factor credential lifetimes in seconds (positive integers).
+# twoFactor:
+#   setupTtlSeconds: 600
+#   acknowledgementTtlSeconds: 300
+#   finalizationTtlSeconds: 300
+#   loginChallengeTtlSeconds: 300
+
 # Passkey (WebAuthn) enrollment limits.
 # Omitted, perUserMax falls back to MAX_PASSKEYS_PER_USER, then 20.
 # passkeys:
@@ -565,6 +572,7 @@ registration:
 # connect-time guard only covers direct, non-proxied connections.
 # speech:
 #   tts:
+#     cacheMaxEntries: 50 # recordings retained per browser tab; 0 disables retention (32 MiB ceiling)
 #     maxInputChars: 20000 # longest text one request may synthesize (each 1,000 chars is a provider call)
 #     openai:
 #       url: ''
@@ -1639,6 +1647,23 @@ endpoints:
 #     turns: 2 # Keep the newest complete user/assistant turns outside the summary
 #     tokens: 2000 # Also preserve up to this many recent tokens
 
+# My Files trash retention, in days (default: 30, range: 1-3650).
+# An earlier staging or file retention deadline takes precedence. At the deadline
+# the file disappears from Trash and can no longer be restored. The daily sweep
+# removes provider objects up to 24 hours later and retries failed removals.
+# While a file is in Trash, LibreChat blocks access through its own routes and tools.
+# Previously issued provider URLs keep their provider-defined lifetime. External
+# vector stores retain their existing membership and may still return file content.
+# fileTrashRetentionDays: 30
+# Purge every 1 to 24 whole hours (default 24). Takes effect at startup.
+# fileTrashPurgeIntervalHours: 24
+# Recovery of abandoned purge claims (1 to 24 whole hours). Provider failures retry on the next sweep.
+# fileTrashPurgeLeaseHours: 24
+# Maximum concurrent database writes per trash or restore request (1-1000).
+# fileTrashWriteConcurrency: 4
+# Maximum files per trash or restore request (1-1000).
+# fileTrashBatchSize: 100
+
 # fileConfig:
 #   skills:
 #     # Bound parallel storage deletes after a failed archive import (default: 8).
@@ -1969,10 +1994,16 @@ endpoints:
 #         label: Anthropic API key
 #         regex: "sk-ant-[A-Za-z0-9_-]{20,}"
 
+# audit:
+#   failClosed: true # Override AUDIT_LOG_FAIL_CLOSED for audited routes. Omit to preserve route defaults.
+
 # ACL writes retry only conflicts on an individual document.
 # permissions:
 #   maxWriteAttempts: 3 # Integer 1-100, including the first attempt.
+#   roleRenameLeaseTtlMs: 60000 # Role rename reservation lifetime between renewals, in milliseconds (1000-600000).
 #   leaseTtlMs: 30000 # Integer 1000-600000. Sharing updates on deployments without transactions hold a per-resource lease this long between renewals.
+#   leasePollMs: 50 # Delay between attempts to acquire a contended lease (1-60000 ms).
+#   leaseIndexBuildWaitMs: 2000 # Lock index readiness deadline (1-60000 ms), bounded by the remaining acquisition time.
 #   leaseWaitMs: 3000 # Integer 0-60000. How long an update waits for a contended lease before answering 409.
 
 # Provider presets can be offered as handoff targets in the agent builder:

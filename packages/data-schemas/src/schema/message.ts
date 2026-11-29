@@ -70,6 +70,7 @@ const messageSchema: Schema<IMessage> = new Schema(
     isUserSubmitted: {
       type: Boolean,
     },
+    artifactRevisions: { type: Object, default: undefined },
     userSubmittedPaths: {
       type: [String],
       default: undefined,
@@ -91,6 +92,10 @@ const messageSchema: Schema<IMessage> = new Schema(
     isTemporary: {
       type: Boolean,
       default: false,
+    },
+    snapshotOwner: {
+      type: new Schema({ streamId: String, createdAt: Number, version: Number }, { _id: false }),
+      select: false,
     },
     unfinished: {
       type: Boolean,

@@ -7,7 +7,12 @@ export * from './react/thread';
 export * from './react/latest';
 export { useShared } from './react/shared';
 export * from './react/approval';
-export { MessageContext, MessagePartIndex, useMessageContext } from './react/message';
+export {
+  ArtifactRevisionsContext,
+  MessageContext,
+  MessagePartIndex,
+  useMessageContext,
+} from './react/message';
 export {
   useMessagePartsHost,
   MessagePartsHostProvider,
@@ -59,6 +64,9 @@ export type { RevealedQueuedTurn } from './react/steer/atoms';
 export {
   runEndByIndex,
   resetQueueFamilies,
+  detachFirstQueue,
+  settleFirstQueue,
+  requestDetachedResume,
   isDetachedRunManual,
   parkDetachedRunEnd,
   settleDetachedRun,

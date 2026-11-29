@@ -1829,6 +1829,19 @@ describe('agent background task config', () => {
   });
 });
 
+describe('speech.tts.cacheMaxEntries', () => {
+  it.each([0, 2, 50])('preserves an entry limit of %i', (cacheMaxEntries) => {
+    const config = configSchema.parse({ version: '1.0', speech: { tts: { cacheMaxEntries } } });
+    expect(config.speech?.tts?.cacheMaxEntries).toBe(cacheMaxEntries);
+  });
+
+  it.each([-1, 0.5])('rejects an invalid entry limit of %s', (cacheMaxEntries) => {
+    expect(
+      configSchema.safeParse({ version: '1.0', speech: { tts: { cacheMaxEntries } } }).success,
+    ).toBe(false);
+  });
+});
+
 describe('speechTab schema', () => {
   it.each(['browser', 'external', 'openai', 'azureOpenAI'])(
     'accepts the speech-to-text engine "%s"',
@@ -3858,5 +3871,33 @@ describe('remote SDK runtime configuration', () => {
     expect(agentsEndpointSchema.safeParse({ sdkRuntimes: { invalid: registration } }).success).toBe(
       false,
     );
+  });
+});
+
+describe('two-factor credential lifetimes', () => {
+  it('defaults omitted lifetimes independently @scenario:defaults', () => {
+    const defaults = {
+      setupTtlSeconds: 600,
+      acknowledgementTtlSeconds: 300,
+      finalizationTtlSeconds: 300,
+      loginChallengeTtlSeconds: 300,
+    };
+    expect(configSchema.parse({ version: '1' }).twoFactor).toEqual(defaults);
+    expect(
+      configSchema.parse({ version: '1', twoFactor: { setupTtlSeconds: 25 } }).twoFactor,
+    ).toEqual({ ...defaults, setupTtlSeconds: 25 });
+  });
+
+  it.each([
+    'setupTtlSeconds',
+    'acknowledgementTtlSeconds',
+    'finalizationTtlSeconds',
+    'loginChallengeTtlSeconds',
+  ])('rejects invalid values for %s @scenario:invalid', (key) => {
+    for (const value of [0, -1, 1.5, '300']) {
+      expect(configSchema.safeParse({ version: '1', twoFactor: { [key]: value } }).success).toBe(
+        false,
+      );
+    }
   });
 });
