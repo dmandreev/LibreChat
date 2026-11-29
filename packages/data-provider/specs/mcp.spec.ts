@@ -819,6 +819,7 @@ describe('MCP schemas', () => {
             requestTimeoutMs: 10000,
             approvalTimeoutMs: 300000,
             maxGrantSeconds: 120,
+            approvalRegistrationEndpoint: 'http://approval:8001/register',
           },
         },
       });
@@ -840,6 +841,7 @@ describe('MCP schemas', () => {
         requestTimeoutMs: 10000,
         approvalTimeoutMs: 300000,
         maxGrantSeconds: 120,
+        approvalRegistrationEndpoint: 'http://approval:8001/register',
       });
       expect(defaults.success && defaults.data.oauth?.ciba).toBeUndefined();
       expect(invalid.success).toBe(false);

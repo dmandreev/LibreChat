@@ -193,6 +193,12 @@ const OAuthOptionsBaseSchema = z.object({
         .string()
         .transform((value) => extractEnvVariable(value))
         .optional(),
+      /** Optional internal binding between a public CIBA request id and its exact channel operation. */
+      approvalRegistrationEndpoint: z
+        .string()
+        .transform((value) => extractEnvVariable(value))
+        .pipe(z.string().url())
+        .optional(),
     })
     .optional(),
   /** OAuth revocation endpoint (optional - can be auto-discovered) */

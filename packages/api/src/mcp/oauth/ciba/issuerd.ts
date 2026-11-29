@@ -133,14 +133,33 @@ export function issuerdApprovalUrl(oauth: MCPOptions['oauth'], value: string): s
     throw new CibaError('invalid_response', 'Issuerd returned an invalid approval URL');
   }
   const endpoint = new URL(issuerdCibaEndpoint(oauth));
-  const expected = new URL('approval', endpoint);
+  const expected = [new URL('approval', endpoint)];
+  const template = oauth?.ciba?.approvalUrlTemplate;
+  if (template) {
+    let configured: URL;
+    try {
+      configured = new URL(template.replace(/\{auth_req_id\}|%7Bauth_req_id%7D/i, 'request'));
+    } catch {
+      throw new CibaError('invalid_response', 'CIBA approval URL template is invalid');
+    }
+    if (
+      (configured.protocol !== 'https:' && configured.protocol !== 'http:') ||
+      configured.username ||
+      configured.password ||
+      configured.hash
+    ) {
+      throw new CibaError('invalid_response', 'CIBA approval URL template is invalid');
+    }
+    expected.push(configured);
+  }
   if (
     (approval.protocol !== 'https:' && approval.protocol !== 'http:') ||
     approval.username ||
     approval.password ||
     approval.hash ||
-    approval.origin !== endpoint.origin ||
-    approval.pathname !== expected.pathname
+    !expected.some(
+      (target) => approval.origin === target.origin && approval.pathname === target.pathname,
+    )
   ) {
     throw new CibaError('invalid_response', 'Issuerd returned an unexpected approval URL');
   }

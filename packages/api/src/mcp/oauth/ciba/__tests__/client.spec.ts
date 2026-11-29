@@ -154,6 +154,81 @@ describe('CIBA client boundaries', () => {
     ).resolves.toMatchObject({ approvalUrl: 'https://idp.example/approve' });
   });
 
+  it('registers the public request id against the exact channel operation', async () => {
+    const fetchFn = jest
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ auth_req_id: 'request', expires_in: 300 }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      )
+      .mockResolvedValueOnce(new Response('', { status: 201 }));
+    const client = new CibaClient({ clientId: 'client', clientSecret: 'secret', fetchFn });
+    await expect(
+      client.start({
+        ...startInput,
+        parameters: { operation_id: 'operation-1' },
+        approvalRegistrationEndpoint: 'http://approval:8001/register',
+      }),
+    ).resolves.toMatchObject({ authReqId: 'request' });
+    expect(fetchFn).toHaveBeenCalledTimes(2);
+    const [url, init] = fetchFn.mock.calls[1];
+    expect(String(url)).toBe('http://approval:8001/register');
+    const body = new URLSearchParams(String(init?.body));
+    expect(body.get('client_id')).toBe('client');
+    expect(body.get('client_secret')).toBe('secret');
+    expect(body.get('auth_req_id')).toBe('request');
+    expect(body.get('login_hint')).toBe(startInput.loginHint);
+    expect(body.get('binding_message')).toBe(startInput.bindingMessage);
+    expect(body.get('resource')).toBe(startInput.resource);
+    expect(body.get('operation_id')).toBe('operation-1');
+  });
+
+  it('fails closed when public request registration is rejected', async () => {
+    const fetchFn = jest
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ auth_req_id: 'request', expires_in: 300 }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: 'invalid_request' }), {
+          status: 409,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      );
+    const client = new CibaClient({ clientId: 'client', clientSecret: 'secret', fetchFn });
+    await expect(
+      client.start({
+        ...startInput,
+        parameters: { operation_id: 'operation-1' },
+        approvalRegistrationEndpoint: 'http://approval:8001/register',
+      }),
+    ).rejects.toMatchObject({ code: 'unknown' });
+    expect(fetchFn).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not send a client secret to an invalid registration endpoint', async () => {
+    const fetchFn = jest.fn(
+      async () =>
+        new Response(JSON.stringify({ auth_req_id: 'request', expires_in: 300 }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+    );
+    const client = new CibaClient({ clientId: 'client', clientSecret: 'secret', fetchFn });
+    await expect(
+      client.start({
+        ...startInput,
+        approvalRegistrationEndpoint: 'https://user:pass@approval.example/register#fragment',
+      }),
+    ).rejects.toMatchObject({ code: 'invalid_response' });
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+  });
+
   it('supports provider-specific form authentication only for initiation', async () => {
     const fetchFn = jest.fn(
       async (_url: string | URL, _init?: RequestInit) =>
@@ -168,6 +243,40 @@ describe('CIBA client boundaries', () => {
     expect(new Headers(init?.headers).has('authorization')).toBe(false);
     expect(String(init?.body)).toContain('client_id=client');
     expect(String(init?.body)).toContain('client_secret=secret');
+  });
+
+  it('does not retain a provider refresh token in the step-up grant', async () => {
+    const fetchFn = jest.fn(
+      async () =>
+        new Response(
+          JSON.stringify({
+            access_token: 'access',
+            token_type: 'DPoP',
+            expires_in: 120,
+            scope: 'openid mcp:step_up',
+            refresh_token: 'refresh',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+    );
+    const client = new CibaClient({ clientId: 'client', fetchFn });
+    await expect(
+      client.poll({
+        tokenEndpoint: startInput.tokenEndpoint,
+        authReqId: 'request',
+        resource: startInput.resource,
+        scope: startInput.scope,
+        intervalMs: 5000,
+      }),
+    ).resolves.toEqual({
+      kind: 'approved',
+      grant: {
+        accessToken: 'access',
+        tokenType: 'DPoP',
+        scope: 'openid mcp:step_up',
+        expiresIn: 120,
+      },
+    });
   });
 
   it('does not accept a Bearer token when DPoP is required', async () => {

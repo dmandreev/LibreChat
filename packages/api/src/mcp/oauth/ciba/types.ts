@@ -31,6 +31,8 @@ export interface CibaStartInput {
   /** Fallback when the IdP does not return `approval_url`: rendered with the
    *  `{auth_req_id}` placeholder replaced by the issued request id. */
   approvalUrlTemplate?: string;
+  /** Optional internal endpoint that binds the public request id to the exact channel operation. */
+  approvalRegistrationEndpoint?: string;
 }
 
 export interface CibaStartResult {

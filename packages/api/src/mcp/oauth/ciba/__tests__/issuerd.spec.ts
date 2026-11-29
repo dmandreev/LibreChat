@@ -148,4 +148,24 @@ describe('Issuerd step-up adapter', () => {
       );
     }
   });
+
+  it('accepts a configured public approval URL with an internal CIBA endpoint', () => {
+    const oauth = {
+      authorization_url: 'https://idp.example.test/realms/demo/protocol/openid-connect/auth',
+      ciba: {
+        endpoint: 'http://keycloak:8080/realms/demo/protocol/openid-connect/ext/ciba/auth',
+        approvalUrlTemplate:
+          'https://idp.example.test/realms/demo/protocol/openid-connect/ext/ciba/approval?auth_req_id=%7Bauth_req_id%7D',
+      },
+    };
+    const approval =
+      'https://idp.example.test/realms/demo/protocol/openid-connect/ext/ciba/approval?auth_req_id=request';
+    expect(issuerdApprovalUrl(oauth, approval)).toBe(approval);
+    expect(() =>
+      issuerdApprovalUrl(
+        oauth,
+        'https://other.example.test/realms/demo/protocol/openid-connect/ext/ciba/approval?auth_req_id=request',
+      ),
+    ).toThrow(expect.objectContaining({ code: 'invalid_response' }));
+  });
 });

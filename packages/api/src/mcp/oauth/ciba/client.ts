@@ -104,6 +104,9 @@ export class CibaClient {
       response.interval > 0
         ? response.interval
         : 5;
+    if (input.approvalRegistrationEndpoint) {
+      await this.register(input, response.auth_req_id);
+    }
     let approvalUrl: string | undefined;
     if (typeof response.approval_url === 'string') {
       approvalUrl = response.approval_url;
@@ -119,6 +122,29 @@ export class CibaClient {
       intervalMs: Math.max(5, interval) * 1000,
       expiresIn: Number(response.expires_in),
     };
+  }
+
+  private async register(input: CibaStartInput, authReqId: string): Promise<void> {
+    const endpoint = new URL(input.approvalRegistrationEndpoint!);
+    if (
+      (endpoint.protocol !== 'https:' && endpoint.protocol !== 'http:') ||
+      endpoint.username ||
+      endpoint.password ||
+      endpoint.hash
+    ) {
+      throw new CibaError('invalid_response', 'CIBA approval registration endpoint is invalid');
+    }
+    const body = new URLSearchParams({
+      auth_req_id: authReqId,
+      login_hint: input.loginHint,
+      binding_message: input.bindingMessage,
+      resource: input.resource,
+      operation_id: input.parameters?.operation_id ?? '',
+    });
+    const { status, body: response } = await this.post(endpoint.href, body, 'client_secret_post');
+    if (status !== 201) {
+      throw this.failure(status, response);
+    }
   }
 
   async poll(input: CibaPollInput): Promise<CibaPollResult> {
@@ -162,9 +188,6 @@ export class CibaClient {
           tokenType: response.token_type,
           scope: response.scope ?? input.scope,
           expiresIn: Number(response.expires_in),
-          ...(typeof response.refresh_token === 'string' && {
-            refreshToken: response.refresh_token,
-          }),
         },
       };
     }

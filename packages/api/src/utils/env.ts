@@ -637,6 +637,8 @@ export function processMCPEnv(params: {
           maxGrantSeconds?: number;
           endpoint?: string;
           return_to?: string;
+          approvalUrlTemplate?: string;
+          approvalRegistrationEndpoint?: string;
         }
       | NonNullable<MCPOptions['oauth']>['scope_claims']
       | undefined

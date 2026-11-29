@@ -2495,6 +2495,7 @@ Please follow these instructions when using tools from the respective MCP server
       ),
       startAuthMethod: 'client_secret_post',
       approvalUrlTemplate: config.oauth.ciba.approvalUrlTemplate,
+      approvalRegistrationEndpoint: config.oauth.ciba.approvalRegistrationEndpoint,
       cibaEndpoint: challenge.backchannelAuthenticationEndpoint,
       tokenEndpoint: config.oauth.token_url!,
       scope: ISSUERD_STEP_UP_SCOPE,

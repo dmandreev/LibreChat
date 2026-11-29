@@ -868,6 +868,7 @@ describe('processMCPEnv', () => {
           enabled: true,
           endpoint: '${MCP_SERVER_URL}/ciba',
           return_to: '${MCP_SERVER_URL}/chat',
+          approvalRegistrationEndpoint: '${MCP_SERVER_URL}/register',
         },
       },
     };
@@ -876,6 +877,7 @@ describe('processMCPEnv', () => {
       enabled: true,
       endpoint: 'https://mcp.example.com/ciba',
       return_to: 'https://mcp.example.com/chat',
+      approvalRegistrationEndpoint: 'https://mcp.example.com/register',
     });
     expect(processMCPEnv({ options, dbSourced: true }).oauth?.ciba).toEqual(options.oauth?.ciba);
   });
