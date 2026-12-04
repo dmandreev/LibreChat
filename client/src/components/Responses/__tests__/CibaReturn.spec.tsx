@@ -47,6 +47,14 @@ test('remembers only an existing conversation without its query string', () => {
   expect(readCibaReturn()).toBeNull();
 });
 
+test('preserves the saved conversation when the route changes before approval', () => {
+  window.history.replaceState({}, '', '/c/chat-a');
+  rememberCibaReturn(false);
+  window.history.replaceState({}, '', '/c/new');
+  rememberCibaReturn(false);
+  expect(readCibaReturn()).toBe('chat-a');
+});
+
 test('restores the exact conversation once after same-tab approval', async () => {
   window.history.replaceState({}, '', '/c/chat-a');
   rememberCibaReturn();

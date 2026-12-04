@@ -7,7 +7,7 @@ function validConversation(value: string | null): value is string {
   return value != null && value !== Constants.NEW_CONVO && CONVERSATION_ID.test(value);
 }
 
-export function rememberCibaReturn(): void {
+export function rememberCibaReturn(clearIfMissing = true): void {
   const match = window.location.pathname.match(/\/c\/([^/]+)\/?$/);
   let conversation: string | null = null;
   if (match) {
@@ -21,7 +21,7 @@ export function rememberCibaReturn(): void {
   try {
     if (conversation) {
       window.sessionStorage.setItem(RETURN_KEY, conversation);
-    } else {
+    } else if (clearIfMissing) {
       window.sessionStorage.removeItem(RETURN_KEY);
     }
   } catch {
@@ -47,6 +47,6 @@ export function clearCibaReturn(): void {
 }
 
 export function assignApproval(url: string): void {
-  rememberCibaReturn();
+  rememberCibaReturn(false);
   window.location.assign(url);
 }

@@ -33,7 +33,7 @@ jest.mock('~/hooks', () => ({
 }));
 
 jest.mock('../useDeadline', () => jest.fn(() => false));
-jest.mock('../navigation', () => ({ assignApproval: jest.fn() }));
+jest.mock('../navigation', () => ({ assignApproval: jest.fn(), rememberCibaReturn: jest.fn() }));
 
 import { assignApproval } from '../navigation';
 

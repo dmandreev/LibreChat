@@ -1,8 +1,8 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Button } from '@librechat/client';
 import { dataService, redactCibaArguments } from 'librechat-data-provider';
 import type { ResponseReviewView } from 'librechat-data-provider';
-import { assignApproval } from './navigation';
+import { assignApproval, rememberCibaReturn } from './navigation';
 import useDeadline from './useDeadline';
 import { useLocalize } from '~/hooks';
 
@@ -13,6 +13,9 @@ export default function CibaApproval({ prompt }: { prompt: ResponseReviewView['o
   const [failed, setFailed] = useState(false);
   const operation = prompt.ciba!;
   const expired = useDeadline(prompt.expiresAt);
+  useEffect(() => {
+    rememberCibaReturn(false);
+  }, []);
   const pending = operation.state === 'requires_approval' || operation.state === 'pending';
   const enabled = pending && !cancelled && !cancelling && !expired;
 
