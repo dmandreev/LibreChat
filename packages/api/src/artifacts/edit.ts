@@ -8,7 +8,7 @@ import type { mergeUserSubmittedPaths } from '../agents/hitl/protection';
 import type { findAllArtifacts, replaceArtifactContent } from './update';
 import type { withMessageToolCallPreviews } from '../messages/previews';
 import type { isContentFilterError } from '../middleware/contentFilter';
-import { getSafeErrorMetadata } from '../utils/errors';
+import { sendHistoryReadError } from '../messages/history';
 import { unescapeLaTeX } from '../utils/latex';
 
 type EditRequest = Request<{ messageId: string }, unknown, TEditArtifactRequest> & {
@@ -23,6 +23,7 @@ interface StoredArtifactMessage {
   attachments?: unknown[];
   artifactRevisions?: Record<string, number>;
   userSubmittedPaths?: string[];
+  playgroundOrigin?: boolean;
   __v?: number;
   isTemporary?: boolean;
   expiredAt?: Date;
@@ -156,7 +157,7 @@ export async function handleArtifactEdit(
       res.status(409).json({ error: 'artifact_revision_conflict' });
       return;
     }
-    await deps.applyForcedRetention(deps.retentionStore, { ctx, conversationId });
+    await deps.applyForcedRetention(deps.retentionStore, { ctx, conversationId, messageId });
     res.status(200).json(
       deps.withMessageToolCallPreviews(
         req,
@@ -174,7 +175,6 @@ export async function handleArtifactEdit(
       res.status(error.statusCode).json(error.body);
       return;
     }
-    logger.error('Error editing artifact:', getSafeErrorMetadata(error));
-    res.status(500).json({ error: 'Internal server error' });
+    sendHistoryReadError(res, error, logger, 'Error editing artifact:');
   }
 }

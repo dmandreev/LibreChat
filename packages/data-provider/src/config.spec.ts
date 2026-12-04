@@ -14,6 +14,7 @@ import {
   configSchema,
   telemetrySchema,
   chatProjectsConfigSchema,
+  projectFilesEnabled,
   DEFAULT_STEER_ARM_CONFIRMATION_TIMEOUT_MS,
   codeEnvironmentUserConfigSchema,
   interfaceSchema,
@@ -31,6 +32,8 @@ import {
   MAX_MCP_APP_PERSISTED_BYTES,
   resolveMCPAppRateLimits,
   resolveMCPAppsPolicy,
+  DEFAULT_MODEL_FETCH_TIMEOUT_MS,
+  MAX_MODEL_FETCH_TIMEOUT_MS,
   endpointSchema,
   azureEndpointSchema,
   isTwoFactorPolicyProvider,
@@ -59,6 +62,17 @@ describe('local configuration cache limits', () => {
       }
     },
   );
+
+  it('reads author-order limits from deployment config independently', () => {
+    const config = configSchema.parse({
+      version: '1.3.18',
+      authorOrderCache: { maxBytes: 4096, maxEntries: 2 },
+      configCache: {},
+    });
+    expect(config.authorOrderCache).toEqual({ maxBytes: 4096, maxEntries: 2 });
+    expect(config.configCache?.maxEntries).toBe(1000);
+    expect(DEPLOYMENT_ONLY_CONFIG_PATHS.authorOrderCache).toBe('operator');
+  });
 
   it('accepts explicit positive bounds and rejects unknown settings', () => {
     expect(
@@ -295,6 +309,37 @@ describe('tenant-scoped custom endpoints', () => {
       }).success,
     ).toBe(false);
   });
+
+  describe('custom endpoint model fetch timeout', () => {
+    it.each([1, DEFAULT_MODEL_FETCH_TIMEOUT_MS, 15_000, MAX_MODEL_FETCH_TIMEOUT_MS])(
+      'accepts valid models.fetchTimeoutMs value %j',
+      (fetchTimeoutMs) => {
+        const custom = {
+          ...endpoint,
+          models: { default: ['test-model'], fetch: true, fetchTimeoutMs },
+        };
+        expect(endpointSchema.parse(custom).models.fetchTimeoutMs).toBe(fetchTimeoutMs);
+        expect(
+          configSchema.parse({ version: '1.2.1', endpoints: { custom: [custom] } }).endpoints
+            ?.custom?.[0].models?.fetchTimeoutMs,
+        ).toBe(fetchTimeoutMs);
+      },
+    );
+
+    it.each([-1, 0, 1.5, MAX_MODEL_FETCH_TIMEOUT_MS + 1, Infinity, '15000'])(
+      'rejects invalid models.fetchTimeoutMs value %j',
+      (fetchTimeoutMs) => {
+        const custom = {
+          ...endpoint,
+          models: { default: ['test-model'], fetch: true, fetchTimeoutMs },
+        };
+        expect(endpointSchema.safeParse(custom).success).toBe(false);
+        expect(
+          configSchema.safeParse({ version: '1.2.1', endpoints: { custom: [custom] } }).success,
+        ).toBe(false);
+      },
+    );
+  });
 });
 
 describe('agent model response timeouts', () => {
@@ -327,19 +372,42 @@ describe('agent model response timeouts', () => {
 });
 
 describe('repository instruction configuration', () => {
-  it('defaults optional reads to two seconds and bounds operator overrides', () => {
+  const defaults = {
+    enabled: true,
+    timeoutMs: 2000,
+    maxBytes: 32768,
+    files: ['AGENTS.md', 'CLAUDE.md'],
+  };
+
+  it('defaults to loading either file within the worker cap, and bounds operator overrides', () => {
     expect(agentsEndpointSchema.parse({}).repositoryInstructions).toBeUndefined();
     expect(
       agentsEndpointSchema.parse({ repositoryInstructions: {} }).repositoryInstructions,
-    ).toEqual({ timeoutMs: 2000 });
+    ).toEqual(defaults);
     expect(
-      agentsEndpointSchema.parse({ repositoryInstructions: { timeoutMs: 5000 } })
-        .repositoryInstructions,
-    ).toEqual({ timeoutMs: 5000 });
+      agentsEndpointSchema.parse({
+        repositoryInstructions: {
+          enabled: false,
+          timeoutMs: 5000,
+          maxBytes: 8192,
+          files: ['AGENTS.md'],
+        },
+      }).repositoryInstructions,
+    ).toEqual({ enabled: false, timeoutMs: 5000, maxBytes: 8192, files: ['AGENTS.md'] });
     for (const timeoutMs of [0, 99, 30_001, 1.5]) {
       expect(
         agentsEndpointSchema.safeParse({ repositoryInstructions: { timeoutMs } }).success,
       ).toBe(false);
+    }
+    for (const maxBytes of [1023, 32769, 2048.5]) {
+      expect(agentsEndpointSchema.safeParse({ repositoryInstructions: { maxBytes } }).success).toBe(
+        false,
+      );
+    }
+    for (const files of [[], ['README.md'], 'AGENTS.md']) {
+      expect(agentsEndpointSchema.safeParse({ repositoryInstructions: { files } }).success).toBe(
+        false,
+      );
     }
   });
 });
@@ -386,6 +454,19 @@ describe('inactive history payload budget', () => {
       expect(interfaceSchema.safeParse({ historyCacheMaxBytes }).success).toBe(false);
     },
   );
+});
+
+describe('shared-link QR configuration', () => {
+  it('defaults QR sharing to enabled', () => {
+    expect(interfaceSchema.parse(undefined).sharedLinks).toMatchObject({ qrCode: true });
+  });
+
+  it.each([true, false])('accepts qrCode: %s alongside other shared-link options', (qrCode) => {
+    expect(interfaceSchema.parse({ sharedLinks: { share: true, qrCode } }).sharedLinks).toEqual({
+      share: true,
+      qrCode,
+    });
+  });
 });
 
 describe('steer escalation confirmation timeout', () => {
@@ -1559,6 +1640,60 @@ describe('agent events config', () => {
     },
   );
 
+  it("keeps a Linear application's block, with every reference an environment variable", () => {
+    const linear = {
+      webhookSecret: '${LINEAR_WEBHOOK_SECRET}',
+      clientId: '${LINEAR_CLIENT_ID}',
+      clientSecret: '${LINEAR_CLIENT_SECRET}',
+      toleranceSeconds: 90,
+      requestTimeoutSeconds: 5,
+      pausedWorkspaces: 500,
+      accessTtlSeconds: 0,
+    };
+    const parsed = parse({ enabled: true, linear });
+    expect(parsed.success && parsed.data.endpoints?.agents?.events?.linear).toEqual(linear);
+    expect(parse({ linear: { webhookSecret: '${LINEAR_WEBHOOK_SECRET}' } }).success).toBe(true);
+  });
+
+  it.each([
+    [4, false],
+    [5, true],
+    [180, true],
+    [181, false],
+    [7.5, false],
+  ])('takes a token renewal interval of %s minutes: %s', (intervalMinutes, ok) => {
+    expect(parse({ renew: { intervalMinutes } }).success).toBe(ok);
+  });
+
+  it.each([
+    [0, false],
+    [1, true],
+    [1000, true],
+    [1001, false],
+    [2.5, false],
+  ])('takes %s token renewals per pass: %s', (maxPerPass, ok) => {
+    expect(parse({ renew: { maxPerPass } }).success).toBe(ok);
+  });
+
+  it.each([
+    ['no signing secret', {}],
+    ['a literal signing secret', { webhookSecret: 'a-literal-value' }],
+    ['a literal client secret', { webhookSecret: '${S}', clientSecret: 'a-literal-value' }],
+    ['a tolerance under five seconds', { webhookSecret: '${S}', toleranceSeconds: 4 }],
+    ['a tolerance over six hours', { webhookSecret: '${S}', toleranceSeconds: 21_601 }],
+    ['a fractional tolerance', { webhookSecret: '${S}', toleranceSeconds: 1.5 }],
+    ['a request timeout of zero', { webhookSecret: '${S}', requestTimeoutSeconds: 0 }],
+    ['a request timeout over a minute', { webhookSecret: '${S}', requestTimeoutSeconds: 61 }],
+    ['fewer than 100 paused workspaces', { webhookSecret: '${S}', pausedWorkspaces: 99 }],
+    ['over a million paused workspaces', { webhookSecret: '${S}', pausedWorkspaces: 1_000_001 }],
+    ['a fractional paused workspace bound', { webhookSecret: '${S}', pausedWorkspaces: 100.5 }],
+    ['a negative member answer lifetime', { webhookSecret: '${S}', accessTtlSeconds: -1 }],
+    ['a member answer lifetime over an hour', { webhookSecret: '${S}', accessTtlSeconds: 3601 }],
+    ['a fractional member answer lifetime', { webhookSecret: '${S}', accessTtlSeconds: 1.5 }],
+  ])('rejects a Linear block with %s', (_case, linear) => {
+    expect(parse({ linear }).success).toBe(false);
+  });
+
   it.each([
     ['a URL as the host', { github: { ...github, host: 'https://github.example.com' } }],
     ['a host with a path', { github: { ...github, host: 'github.example.com/api' } }],
@@ -1570,9 +1705,35 @@ describe('agent events config', () => {
     ['an excerpt under 16 characters', { limits: { excerpt: 15 } }],
     ['an excerpt over 65,536 characters', { limits: { excerpt: 65_537 } }],
     ['a fractional excerpt', { limits: { excerpt: 100.5 } }],
+    ['a Linear session prompt under 16 characters', { limits: { linearSessionPrompt: 15 } }],
+    ['a Linear session prompt over 65,536 characters', { limits: { linearSessionPrompt: 65_537 } }],
+    ['a fractional Linear session prompt limit', { limits: { linearSessionPrompt: 100.5 } }],
     ['a fan-out of zero', { limits: { fanout: 0 } }],
     ['a fan-out over 100', { limits: { fanout: 101 } }],
     ['a switch that is not a boolean', { enabled: 'yes' }],
+    ['a body limit under 64 KiB', { maxBodyBytes: 65_535 }],
+    ['a body limit over 25 MiB', { maxBodyBytes: 26_214_401 }],
+    ['a fractional body limit', { maxBodyBytes: 100_000.5 }],
+    ['a history request of no runs', { runs: { listed: 0 } }],
+    ['a history request of over 100 runs', { runs: { listed: 101 } }],
+    ['a fractional history request', { runs: { listed: 2.5 } }],
+    ['a history request that is not a number', { runs: { listed: '20' } }],
+    ['a redelivery switch that is not a boolean', { redeliver: { enabled: 'no' } }],
+    ['a redelivery interval under five minutes', { redeliver: { intervalMinutes: 4 } }],
+    ['a redelivery interval over a day', { redeliver: { intervalMinutes: 1441 } }],
+    ['a redelivery lookback of zero', { redeliver: { lookbackHours: 0 } }],
+    ['a redelivery lookback over seven days', { redeliver: { lookbackHours: 169 } }],
+    ['no redeliveries a pass', { redeliver: { maxPerPass: 0 } }],
+    ['over 1000 redeliveries a pass', { redeliver: { maxPerPass: 1001 } }],
+    ['no redelivery attempts', { redeliver: { maxAttempts: 0 } }],
+    ['over ten redelivery attempts', { redeliver: { maxAttempts: 11 } }],
+    ['a fractional redelivery interval', { redeliver: { intervalMinutes: 7.5 } }],
+    ['no webhook tolerance', { webhook: { toleranceSeconds: 0 } }],
+    ['a webhook tolerance over an hour', { webhook: { toleranceSeconds: 3601 } }],
+    ['a webhook body under 1 KiB', { webhook: { maxBodyBytes: 1023 } }],
+    ['a webhook body over 25 MiB', { webhook: { maxBodyBytes: 26_214_401 } }],
+    ['a negative number of webhook sources', { webhook: { maxSources: -1 } }],
+    ['over 1000 webhook sources', { webhook: { maxSources: 1001 } }],
   ])('rejects %s', (_name, events) => {
     expect(parse(events).success).toBe(false);
   });
@@ -1583,8 +1744,69 @@ describe('agent events config', () => {
     ['the longest request timeout', { github: { ...github, requestTimeoutSeconds: 60 } }],
     ['no reuse of access answers', { github: { ...github, accessTtlSeconds: 0 } }],
     ['the longest access lifetime', { github: { ...github, accessTtlSeconds: 3600 } }],
+    ['the smallest body limit', { maxBodyBytes: 65_536 }],
+    ['the largest body limit', { maxBodyBytes: 26_214_400 }],
+    ['the smallest history request', { runs: { listed: 1 } }],
+    ['the largest history request', { runs: { listed: 100 } }],
+    ['redelivery turned off', { redeliver: { enabled: false } }],
+    [
+      'the smallest redelivery bounds',
+      { redeliver: { intervalMinutes: 5, lookbackHours: 1, maxPerPass: 1, maxAttempts: 1 } },
+    ],
+    [
+      'the largest redelivery bounds',
+      {
+        redeliver: { intervalMinutes: 1440, lookbackHours: 168, maxPerPass: 1000, maxAttempts: 10 },
+      },
+    ],
+    ['the smallest webhook bounds', { webhook: { toleranceSeconds: 1, maxBodyBytes: 1024 } }],
+    [
+      'the largest webhook bounds',
+      { webhook: { toleranceSeconds: 3600, maxBodyBytes: 26_214_400, maxSources: 1000 } },
+    ],
+    ['no webhook sources at all', { webhook: { maxSources: 0 } }],
   ])('accepts %s', (_name, events) => {
     expect(parse(events).success).toBe(true);
+  });
+
+  it.each([16, 65_536])(
+    'keeps a Linear session prompt limit of %s characters',
+    (linearSessionPrompt) => {
+      const result = parse({ limits: { linearSessionPrompt } });
+      expect(result.success && result.data.endpoints?.agents?.events?.limits).toEqual({
+        linearSessionPrompt,
+      });
+    },
+  );
+
+  it('keeps the most runs a history request may ask for, and none where it is unset', () => {
+    const set = parse({ enabled: true, runs: { listed: 50 } });
+    expect(set.success && set.data.endpoints?.agents?.events?.runs).toEqual({ listed: 50 });
+    const unset = parse({ enabled: true, runs: { perHour: 5 } });
+    expect(unset.success && unset.data.endpoints?.agents?.events?.runs).toEqual({ perHour: 5 });
+  });
+
+  it('leaves redelivery unset, for the reader to default, unless the operator sets it', () => {
+    const unset = parse({ enabled: true, github });
+    expect(unset.success && unset.data.endpoints?.agents?.events?.redeliver).toBeUndefined();
+    const set = parse({ enabled: true, github, redeliver: { lookbackHours: 24 } });
+    expect(set.success && set.data.endpoints?.agents?.events?.redeliver).toEqual({
+      lookbackHours: 24,
+    });
+  });
+
+  it('leaves the webhook bounds unset, for the reader to default, unless the operator sets them', () => {
+    const unset = parse({ enabled: true });
+    expect(unset.success && unset.data.endpoints?.agents?.events?.webhook).toBeUndefined();
+    const set = parse({ enabled: true, webhook: { toleranceSeconds: 60 } });
+    expect(set.success && set.data.endpoints?.agents?.events?.webhook).toEqual({
+      toleranceSeconds: 60,
+    });
+  });
+
+  it('keeps no secret under the webhook block: a source holds its own', () => {
+    const set = parse({ enabled: true, webhook: { secret: 'whsec_abc', maxSources: 2 } });
+    expect(set.success && set.data.endpoints?.agents?.events?.webhook).toEqual({ maxSources: 2 });
   });
 
   it('is set in librechat.yaml only', () => {
@@ -1838,6 +2060,19 @@ describe('speech.tts.cacheMaxEntries', () => {
   it.each([-1, 0.5])('rejects an invalid entry limit of %s', (cacheMaxEntries) => {
     expect(
       configSchema.safeParse({ version: '1.0', speech: { tts: { cacheMaxEntries } } }).success,
+    ).toBe(false);
+  });
+});
+
+describe('speech.tts.prefetchChunks', () => {
+  it.each([1, 4, 32])('preserves a prefetch concurrency of %i', (prefetchChunks) => {
+    const config = configSchema.parse({ version: '1.0', speech: { tts: { prefetchChunks } } });
+    expect(config.speech?.tts?.prefetchChunks).toBe(prefetchChunks);
+  });
+
+  it.each([0, -1, 1.5, 33])('rejects an invalid prefetch concurrency of %s', (prefetchChunks) => {
+    expect(
+      configSchema.safeParse({ version: '1.0', speech: { tts: { prefetchChunks } } }).success,
     ).toBe(false);
   });
 });
@@ -2562,6 +2797,18 @@ describe('allowedAddressesSchema', () => {
 });
 
 describe('webSearchSchema', () => {
+  it('accepts a reranker timeout within the Node timer range and rejects invalid values', () => {
+    expect(webSearchSchema.parse({ rerankerTimeout: 30000 }).rerankerTimeout).toBe(30000);
+    expect(webSearchSchema.parse({ rerankerTimeout: 2_147_483_647 }).rerankerTimeout).toBe(
+      2_147_483_647,
+    );
+    expect(webSearchSchema.parse({}).rerankerTimeout).toBeUndefined();
+    expect(() => webSearchSchema.parse({ rerankerTimeout: 0 })).toThrow();
+    expect(() => webSearchSchema.parse({ rerankerTimeout: -1 })).toThrow();
+    expect(() => webSearchSchema.parse({ rerankerTimeout: 1.5 })).toThrow();
+    expect(() => webSearchSchema.parse({ rerankerTimeout: 2_147_483_648 })).toThrow();
+  });
+
   it('accepts Tavily string modes for answer and raw content options', () => {
     const result = webSearchSchema.parse({
       tavilySearchOptions: {
@@ -3095,6 +3342,48 @@ describe('interface theme config', () => {
     );
     expect(chatProjectsConfigSchema.safeParse({ maxDescriptionLength: 10001 }).success).toBe(false);
   });
+
+  it('accepts 0 to turn instructions or descriptions off, and nothing below it', () => {
+    const off = chatProjectsConfigSchema.parse({
+      maxInstructionsLength: 0,
+      maxDescriptionLength: 0,
+    });
+    expect(off).toMatchObject({ maxInstructionsLength: 0, maxDescriptionLength: 0 });
+    expect(chatProjectsConfigSchema.safeParse({ maxInstructionsLength: -1 }).success).toBe(false);
+    expect(chatProjectsConfigSchema.safeParse({ maxDescriptionLength: -1 }).success).toBe(false);
+  });
+
+  it('takes project file controls and refuses unknown keys or bad patterns', () => {
+    const files = {
+      enabled: false,
+      fileSizeLimit: 10,
+      totalSizeLimit: 50,
+      supportedMimeTypes: ['^application/pdf$'],
+    };
+    expect(chatProjectsConfigSchema.parse({ files, maxFiles: 0 })).toMatchObject({
+      files,
+      maxFiles: 0,
+    });
+    expect(chatProjectsConfigSchema.safeParse({ files: { maxFiles: 1 } }).success).toBe(false);
+    expect(chatProjectsConfigSchema.safeParse({ files: { fileSizeLimit: 0 } }).success).toBe(false);
+    expect(
+      chatProjectsConfigSchema.safeParse({ files: { supportedMimeTypes: ['(unclosed'] } }).success,
+    ).toBe(false);
+  });
+
+  it('turns project files off with files.enabled false or maxFiles 0', () => {
+    expect(projectFilesEnabled(undefined)).toBe(true);
+    expect(projectFilesEnabled({ maxFiles: 50 })).toBe(true);
+    expect(projectFilesEnabled({ maxFiles: 0 })).toBe(false);
+    expect(projectFilesEnabled({ files: { enabled: false } })).toBe(false);
+  });
+
+  it('leaves maxProjectsPerUser unset by default and bounds it when set', () => {
+    expect(chatProjectsConfigSchema.parse({}).maxProjectsPerUser).toBeUndefined();
+    expect(chatProjectsConfigSchema.parse({ maxProjectsPerUser: 20 }).maxProjectsPerUser).toBe(20);
+    expect(chatProjectsConfigSchema.safeParse({ maxProjectsPerUser: 0 }).success).toBe(false);
+    expect(chatProjectsConfigSchema.safeParse({ maxProjectsPerUser: 10001 }).success).toBe(false);
+  });
 });
 
 describe('policy link URLs', () => {
@@ -3379,6 +3668,15 @@ it.each([{ baseMs: 1 }, { maxMs: 600001 }, { baseMs: 1000, maxMs: 500 }])(
     ).toBe(false);
   },
 );
+
+describe('conversation playground', () => {
+  it('requires an explicit deployment opt-in', () => {
+    expect(interfaceSchema.parse(undefined).playground).toBe(false);
+    expect(interfaceSchema.parse({}).playground).toBe(false);
+    expect(interfaceSchema.parse({ playground: true }).playground).toBe(true);
+    expect(interfaceSchema.safeParse({ playground: 'true' }).success).toBe(false);
+  });
+});
 
 describe('conversation title ownership rollout', () => {
   it('defaults running rename on when the option is omitted', () => {
@@ -3874,6 +4172,32 @@ describe('remote SDK runtime configuration', () => {
   });
 });
 
+describe('telemetry.productTracking', () => {
+  it('defaults an explicit empty policy to off and leaves absent telemetry unchanged', () => {
+    expect(configSchema.parse({ version: '1.3.18' }).telemetry).toBeUndefined();
+    expect(telemetrySchema.parse({ productTracking: {} }).productTracking).toEqual({
+      enabled: false,
+    });
+  });
+
+  it.each([false, true])('accepts explicit enabled: %p', (enabled) => {
+    expect(telemetrySchema.parse({ productTracking: { enabled } }).productTracking).toEqual({
+      enabled,
+    });
+  });
+
+  it.each([{ enabled: 'true' }, { enable: true }])(
+    'rejects invalid policy %p',
+    (productTracking) => {
+      expect(telemetrySchema.safeParse({ productTracking }).success).toBe(false);
+    },
+  );
+
+  it('holds the whole policy at the deployment boundary', () => {
+    expect(DEPLOYMENT_ONLY_CONFIG_PATHS['telemetry.productTracking']).toBe('operator');
+  });
+});
+
 describe('two-factor credential lifetimes', () => {
   it('defaults omitted lifetimes independently @scenario:defaults', () => {
     const defaults = {
@@ -3898,6 +4222,141 @@ describe('two-factor credential lifetimes', () => {
       expect(configSchema.safeParse({ version: '1', twoFactor: { [key]: value } }).success).toBe(
         false,
       );
+    }
+  });
+});
+
+describe('custom endpoint freeOfCharge schema', () => {
+  const baseEndpoint = {
+    name: 'LocalOllama',
+    apiKey: 'ollama',
+    baseURL: 'http://localhost:11434/v1',
+    models: { default: ['llama3'] },
+  };
+
+  it('accepts freeOfCharge when true, false, or omitted', () => {
+    expect(endpointSchema.parse({ ...baseEndpoint, freeOfCharge: true }).freeOfCharge).toBe(true);
+    expect(endpointSchema.parse({ ...baseEndpoint, freeOfCharge: false }).freeOfCharge).toBe(false);
+    expect(endpointSchema.parse(baseEndpoint).freeOfCharge).toBeUndefined();
+  });
+
+  it('rejects non-boolean freeOfCharge values', () => {
+    for (const invalid of ['true', 1, null]) {
+      expect(endpointSchema.safeParse({ ...baseEndpoint, freeOfCharge: invalid }).success).toBe(
+        false,
+      );
+    }
+  });
+});
+
+describe('speech.stt.openai language and extraParams schema', () => {
+  const baseOpenAI = {
+    apiKey: 'sk-test',
+    model: 'whisper-1',
+  };
+
+  const parseOpenAI = (overrides: Record<string, unknown> = {}) =>
+    configSchema.safeParse({
+      version: '1.0',
+      speech: {
+        stt: {
+          openai: { ...baseOpenAI, ...overrides },
+        },
+      },
+    });
+
+  it('works without optional language and extraParams fields', () => {
+    const result = parseOpenAI();
+    expect(result.success).toBe(true);
+    if (result.success) {
+      expect(result.data.speech?.stt?.openai?.language).toBeUndefined();
+      expect(result.data.speech?.stt?.openai?.extraParams).toBeUndefined();
+    }
+  });
+
+  it.each(['pl', 'en', 'en-us', 'en-US', 'EN-US', 'pt-br', 'zh-CN'])(
+    'accepts valid language code %p',
+    (language) => {
+      const result = parseOpenAI({ language });
+      expect(result.success).toBe(true);
+      if (result.success) {
+        expect(result.data.speech?.stt?.openai?.language).toBe(language);
+      }
+    },
+  );
+
+  it.each(['', ' ', 'Polish', 'xyz123', 'e', 'en_US', 'en-USA', 'en-US-x', '12'])(
+    'rejects invalid language code %p',
+    (language) => {
+      expect(parseOpenAI({ language }).success).toBe(false);
+    },
+  );
+
+  it('accepts primitive string, finite number, and boolean extraParams including falsy values', () => {
+    const extraParams = {
+      vad_filter: true,
+      word_timestamps: false,
+      beam_size: 5,
+      temperature: 0,
+      prompt: '',
+      hotwords: 'LibreChat',
+    };
+    const result = parseOpenAI({ extraParams });
+    expect(result.success).toBe(true);
+    if (result.success) {
+      expect(result.data.speech?.stt?.openai?.extraParams).toEqual(extraParams);
+    }
+  });
+
+  it.each([
+    { desc: 'null value', extraParams: { bad: null } },
+    { desc: 'nested object', extraParams: { nested: { a: 1 } } },
+    { desc: 'array value', extraParams: { list: ['a'] } },
+    { desc: 'Infinity value', extraParams: { temp: Number.POSITIVE_INFINITY } },
+    { desc: 'NaN value', extraParams: { temp: Number.NaN } },
+    { desc: 'empty key', extraParams: { '': 'value' } },
+  ])('rejects extraParams with $desc', ({ extraParams }) => {
+    expect(parseOpenAI({ extraParams }).success).toBe(false);
+  });
+
+  it.each(['file', 'model', 'language', 'stream', 'response_format', 'constructor', 'prototype'])(
+    'rejects reserved extraParams key %p',
+    (key) => {
+      expect(parseOpenAI({ extraParams: { [key]: 'bad', vad_filter: true } }).success).toBe(false);
+    },
+  );
+
+  it('strips __proto__ as an own key in extraParams without polluting Object.prototype', () => {
+    const extraParams = JSON.parse('{"__proto__":"bad","vad_filter":true}');
+    const result = parseOpenAI({ extraParams });
+    expect(result.success).toBe(true);
+    if (result.success) {
+      const parsed = result.data.speech?.stt?.openai?.extraParams;
+      expect(parsed).toEqual({ vad_filter: true });
+      expect(Object.prototype.hasOwnProperty.call(parsed, '__proto__')).toBe(false);
+    }
+  });
+
+  it('does not include language or extraParams on azureOpenAI schema', () => {
+    const result = configSchema.safeParse({
+      version: '1.0',
+      speech: {
+        stt: {
+          azureOpenAI: {
+            instanceName: 'inst',
+            apiKey: 'sk-test',
+            deploymentName: 'dep',
+            apiVersion: '2024-02-01',
+            language: 'pl',
+            extraParams: { vad_filter: true },
+          },
+        },
+      },
+    });
+    expect(result.success).toBe(true);
+    if (result.success) {
+      expect(result.data.speech?.stt?.azureOpenAI).not.toHaveProperty('language');
+      expect(result.data.speech?.stt?.azureOpenAI).not.toHaveProperty('extraParams');
     }
   });
 });

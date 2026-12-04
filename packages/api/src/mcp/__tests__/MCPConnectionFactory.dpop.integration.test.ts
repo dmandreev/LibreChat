@@ -9,8 +9,8 @@ import type {
 import type * as t from '~/mcp/types';
 import { createDpopTestServer, type DpopTestServer } from './helpers/dpopTestServer';
 import { MCPTokenStorage, MCPOAuthHandler, DpopSessionStore } from '~/mcp/oauth';
-import { MockKeyv, InMemoryTokenStore } from './helpers/oauthTestServer';
 import { MCPConnectionFactory } from '~/mcp/MCPConnectionFactory';
+import { InMemoryTokenStore } from './helpers/oauthTestServer';
 import { FlowStateManager } from '~/flow/manager';
 import { MCPConnection } from '~/mcp/connection';
 
@@ -56,7 +56,7 @@ const USER_ID = 'user';
 const CLIENT_ID = 'client';
 
 function createFlowManager(): FlowStateManager<MCPOAuthTokens> {
-  return new FlowStateManager(new MockKeyv<MCPOAuthTokens>() as unknown as Keyv, {
+  return new FlowStateManager(new Keyv(), {
     ttl: 30000,
     ci: true,
   });

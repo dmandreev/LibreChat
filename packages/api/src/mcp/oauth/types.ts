@@ -80,6 +80,7 @@ export interface OAuthClientInformation {
 }
 
 export interface MCPOAuthFlowMetadata extends FlowMetadata {
+  csrfAttemptBound?: boolean;
   serverName: string;
   userId: string;
   serverUrl: string;

@@ -7,6 +7,7 @@ jest.mock('@librechat/agents', () => ({
 }));
 
 jest.mock('@librechat/api', () => ({
+  ...jest.requireActual('../__test-utils__/playground'),
   handleArtifactEdit: jest.requireActual('../../../../packages/api/src/artifacts/edit')
     .handleArtifactEdit,
   prepareToolCallPreviews: jest.fn(() => (messages) => Promise.resolve(messages)),
@@ -147,6 +148,7 @@ describe('message writes that bypass conversation retention', () => {
         {
           ctx: expect.objectContaining({ userId, interfaceConfig }),
           conversationId,
+          messageId,
         },
       );
     });
@@ -245,6 +247,7 @@ describe('message writes that bypass conversation retention', () => {
         {
           ctx: expect.objectContaining({ userId, interfaceConfig }),
           conversationId,
+          messageId: saveMessage.mock.calls[0][1].messageId,
         },
       );
     });

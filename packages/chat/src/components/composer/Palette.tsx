@@ -9,7 +9,8 @@ import React, {
 } from 'react';
 import { useSetAtom } from 'jotai';
 import * as Ariakit from '@ariakit/react';
-import { Pin, Star, Plus, Search, ChevronDown } from 'lucide-react';
+import { isSvgMimeType } from 'librechat-data-provider';
+import { X, Pin, Star, Plus, Search, ChevronDown } from 'lucide-react';
 import {
   Button,
   cn,
@@ -46,6 +47,7 @@ const HEADER_ACTION_HEIGHT = 32;
 const SECTION_LIMIT = 5;
 const ROW_HEIGHT = 34;
 const ROW_HEIGHT_DESC = 46;
+const ROW_HEIGHT_DESC_MOBILE = 62;
 /* Kept short enough that the popup clears the space below the composer, so it
    opens downward instead of Ariakit flipping it up over the thread. */
 const LIST_MAX_HEIGHT = 300;
@@ -155,12 +157,20 @@ function formatFileDate(file: TFile): string {
   });
 }
 
-function rowHeight(row: PaletteRow): number {
+function isTextTruncated(element: HTMLElement): boolean {
+  return element.scrollWidth > element.clientWidth || element.scrollHeight > element.clientHeight;
+}
+
+function rowHeight(row: PaletteRow, wrapDescription = false): number {
   if (row.type === 'header') {
     return row.showAll != null || row.pin != null ? HEADER_ACTION_HEIGHT : HEADER_HEIGHT;
   }
-  if (row.type === 'entry' && row.entry.description != null && row.entry.description !== '') {
-    return ROW_HEIGHT_DESC;
+  if (
+    row.type === 'entry' &&
+    row.entry.description != null &&
+    row.entry.description.trim() !== ''
+  ) {
+    return wrapDescription ? ROW_HEIGHT_DESC_MOBILE : ROW_HEIGHT_DESC;
   }
   if (row.type === 'file') {
     return ROW_HEIGHT_DESC;
@@ -279,8 +289,8 @@ function Palette({
      was up reopened it instead of closing it. */
   /* Above the composer on a phone, where the composer sits at the bottom of the
      screen; the lift below exists only to make room for the downward popup. */
-  const opensUp = useMediaQuery('(max-width: 767px)');
-  const popover = Ariakit.usePopoverStore({ placement: opensUp ? 'top-start' : 'bottom-start' });
+  const mobile = useMediaQuery('(max-width: 767px), (pointer: coarse)');
+  const popover = Ariakit.usePopoverStore({ placement: mobile ? 'top-start' : 'bottom-start' });
   const open = popover.useState('open');
   useEffect(() => {
     if (open) {
@@ -359,6 +369,8 @@ function Palette({
    *  or `null` before any. The device's primary pointer cannot answer this: a
    *  tablet with a hardware keyboard stays `(pointer: coarse)` while typing. */
   const touchInteractionRef = useRef<boolean | null>(null);
+  const isTouch = () =>
+    touchInteractionRef.current ?? window.matchMedia('(pointer: coarse)').matches;
   const recordPointer = useCallback((event: { pointerType?: string }) => {
     if (typeof event.pointerType === 'string') {
       touchInteractionRef.current = event.pointerType !== 'mouse';
@@ -383,6 +395,7 @@ function Palette({
   const liftAtom = useMemo(() => composerLiftFamily(index), [index]);
   const setLift = useSetAtom(liftAtom);
   const { ref: popoverRef, height: popupHeight } = useElementSize<HTMLDivElement>();
+  const { ref: measureList, height: mobileListHeight } = useElementSize<HTMLDivElement>();
   const reducedMotion = useReducedMotion();
 
   /* Rather than let the popup push the document taller (which puts a scrollbar
@@ -432,7 +445,7 @@ function Palette({
   useEffect(() => () => applyLift(0), [applyLift]);
   const baselineRef = useRef<number | null>(null);
   const updateLift = useCallback(() => {
-    if (!mounted || opensUp) {
+    if (!mounted || mobile) {
       baselineRef.current = null;
       applyLift(0);
       return;
@@ -453,12 +466,12 @@ function Palette({
       viewport != null ? viewport.offsetTop + viewport.height : window.innerHeight;
     applyLift(Math.max(0, Math.ceil(needed - (viewportBottom - baselineRef.current))));
     follow();
-  }, [mounted, opensUp, popupHeight, applyLift, anchorRef, follow]);
+  }, [mounted, mobile, popupHeight, applyLift, anchorRef, follow]);
 
   useLayoutEffect(updateLift, [updateLift]);
 
   useEffect(() => {
-    if (!mounted) {
+    if (!mounted || mobile) {
       return;
     }
     const viewport = window.visualViewport;
@@ -477,7 +490,7 @@ function Palette({
       viewport?.removeEventListener('resize', updateLift);
       viewport?.removeEventListener('scroll', updateLift);
     };
-  }, [mounted, updateLift, anchorRef]);
+  }, [mounted, mobile, updateLift, anchorRef]);
 
   const query = search.trim().toLowerCase();
 
@@ -644,10 +657,10 @@ function Palette({
     let height = 0;
     for (const row of rows) {
       tops.set(row.key, height);
-      height += rowHeight(row);
+      height += rowHeight(row, mobile);
     }
     return { tops, height };
-  }, [rows]);
+  }, [rows, mobile]);
 
   /** The row set itself, ignoring anything that changes inside a row. */
   const signature = useMemo(() => rows.map((row) => row.key).join(KEY_SEP), [rows]);
@@ -710,12 +723,13 @@ function Palette({
      the same entry animated. Playing the move after the re-insertion, rather
      than asking the browser to notice it, is what makes the two symmetric. */
   const previousTops = useRef(layout.tops);
-  const measuredSignature = useRef(signature);
+  const layoutSignature = `${mobile ? 'm' : 'd'}:${signature}`;
+  const measuredSignature = useRef(layoutSignature);
   useLayoutEffect(() => {
     /* Dropping the cache re-walks every offset from the top of the list, so it
-       is worth doing only when the rows themselves changed. */
-    if (measuredSignature.current !== signature) {
-      measuredSignature.current = signature;
+       is worth doing only when the rows or their mobile wrapping height changed. */
+    if (measuredSignature.current !== layoutSignature) {
+      measuredSignature.current = layoutSignature;
       listRef.current?.recomputeRowHeights(0);
     }
     const before = previousTops.current;
@@ -738,7 +752,7 @@ function Palette({
         easing: ROW_SHIFT_EASING,
       });
     }
-  }, [layout, signature, instant, reducedMotion]);
+  }, [layout, layoutSignature, instant, reducedMotion]);
 
   /** Second beat of the close: the faded rows give up their space. */
   useEffect(() => {
@@ -774,8 +788,8 @@ function Palette({
   /* Stable across renders: the list compares this by identity and throws away
      its whole style cache whenever it changes. */
   const measureRow = useCallback(
-    ({ index: row }: { index: number }) => rowHeight(rows[row]),
-    [rows],
+    ({ index: row }: { index: number }) => rowHeight(rows[row], mobile),
+    [rows, mobile],
   );
 
   /* Cleared on unmount rather than on close: the popup stays up through its
@@ -1097,7 +1111,7 @@ function Palette({
                     hides on error so an unreachable thumbnail (remote storage,
                     expired links) degrades to an empty tile instead of a broken
                     glyph. */}
-                {file.type?.startsWith('image') === true ? (
+                {file.type?.startsWith('image') === true && !isSvgMimeType(file.type) ? (
                   <span
                     aria-hidden="true"
                     className="bg-surface-tertiary size-7 shrink-0 overflow-hidden rounded-md"
@@ -1140,7 +1154,7 @@ function Palette({
          that has already happened. */
       const departing = row.type === 'attach' && row.entry.primary !== true && collapsing;
       const { label, icon } = row.entry;
-      const description = isEntry ? row.entry.description : undefined;
+      const description = isEntry ? row.entry.description?.trim() : undefined;
       const status = isEntry ? row.entry.status : undefined;
       const checked = isEntry ? row.entry.active : false;
       const favorited = isEntry && row.isFavorite;
@@ -1212,7 +1226,23 @@ function Palette({
                 {/* Announce the status when a label is available. */}
                 {status?.label && <span className="sr-only">{status.label}</span>}
                 {description != null && description !== '' && (
-                  <span className="text-text-secondary truncate text-xs">{description}</span>
+                  <TooltipAnchor
+                    description={description}
+                    side="bottom"
+                    focusable={false}
+                    showOnHover={(event) => isTextTruncated(event.currentTarget)}
+                    className="cursor-pointer"
+                    render={
+                      <span
+                        className={cn(
+                          'text-text-secondary text-xs',
+                          mobile ? 'line-clamp-2 whitespace-normal' : 'truncate',
+                        )}
+                      >
+                        {description}
+                      </span>
+                    }
+                  />
                 )}
               </span>
             </Button>
@@ -1305,6 +1335,7 @@ function Palette({
     },
     [
       rows,
+      mobile,
       activeIndex,
       handleRowClick,
       favoritesEnabled,
@@ -1317,6 +1348,8 @@ function Palette({
     ],
   );
 
+  const desiredListHeight = Math.min(layout.height, LIST_MAX_HEIGHT);
+  const listHeight = mobile ? Math.min(desiredListHeight, mobileListHeight) : desiredListHeight;
   const disclosureLabel = dictating
     ? localize('com_ui_cancel')
     : localize('com_ui_composer_palette');
@@ -1351,19 +1384,24 @@ function Palette({
                  form. */
               disabled={disabled}
               aria-label={disclosureLabel}
-              /* Kept as the disclosure while dictating rather than swapped for a
-                 plain cancel button: a swap would mount a fresh element already
-                 at its final angle, and the turn is the whole point. Ariakit
-                 honours `defaultPrevented`, so claiming the click here stops the
-                 popover from opening. */
+              /* Ariakit honours `defaultPrevented`, so cancelling dictation
+                 through the disclosure does not also open the popover. */
               onPointerDown={recordPointer}
               onKeyDown={recordKeyboard}
               onClick={(event) => {
-                if (!dictating) {
+                if (dictating) {
+                  event.preventDefault();
+                  onCancel?.();
                   return;
                 }
-                event.preventDefault();
-                onCancel?.();
+                // A shortcut or keyboard activation dispatches a click without a pointer.
+                if (event.detail === 0) {
+                  recordKeyboard();
+                }
+                if (!popover.getState().open && isTouch()) {
+                  // Safari does not focus a tapped button. Release the message field if typing.
+                  event.currentTarget.focus({ preventScroll: true });
+                }
               }}
               render={
                 <TooltipAnchor
@@ -1379,7 +1417,7 @@ function Palette({
                   than two icons swapping. */}
               <Plus
                 className={cn(
-                  'animate-composer-icon size-5',
+                  'size-5',
                   open || dictating
                     ? 'text-text-primary rotate-45'
                     : 'text-text-secondary group-hover:text-text-primary',
@@ -1392,14 +1430,17 @@ function Palette({
               Floating UI treats that boundary as a containing block and subtracts
               its offset even in browsers where fixed elements use the viewport. */}
           <Ariakit.Popover
+            data-icon-motion="off"
             portal
             data-chat-pane-portal={index}
             preserveTabOrder
             fixed
             gutter={POPOVER_GUTTER}
-            ref={popoverRef}
+            ref={mobile ? undefined : popoverRef}
             unmountOnHide
             initialFocus={inputRef}
+            // Touch opens for browsing. Only a tap on search should raise the keyboard.
+            autoFocusOnShow={() => !isTouch()}
             /* Ariakit otherwise restores focus to the disclosure, leaving the
                composer inert after Escape, an outside click, or a terminal
                upload row. Keep a touch close from summoning the on-screen
@@ -1415,8 +1456,7 @@ function Palette({
                   openingCatalogRef.current = false;
                   return;
                 }
-                const touch =
-                  touchInteractionRef.current ?? window.matchMedia('(pointer: coarse)').matches;
+                const touch = isTouch();
                 /* Each opening answers for itself: a later one opened by the
                    upload shortcut must not inherit this session's input. */
                 touchInteractionRef.current = null;
@@ -1444,12 +1484,26 @@ function Palette({
             hideOnInteractOutside={(event) =>
               !disclosureRef.current?.contains(event.target as Node)
             }
-            /* Anchored to the composer, not the `+` button, so the menu spans
-               the composer's width and sits flush above it. */
-            getAnchorRect={() => anchorRef.current?.getBoundingClientRect() ?? null}
+            getAnchorRect={() => {
+              const rect = anchorRef.current?.getBoundingClientRect() ?? null;
+              const viewport = window.visualViewport;
+              if (!mobile || rect == null || viewport == null) {
+                return rect;
+              }
+              // Convert pageTop to client coordinates, including Safari's panned viewport.
+              const top = document.documentElement.getBoundingClientRect().top + viewport.pageTop;
+              const bottom = top + viewport.height;
+              // If the keyboard covers the composer, anchor to the visible bottom instead.
+              return rect.top < top || rect.bottom > bottom
+                ? new DOMRect(rect.x, bottom, rect.width, 0)
+                : rect;
+            }}
             aria-label={localize('com_ui_composer_palette')}
             style={{ width: 'var(--popover-anchor-width)' }}
-            className="animate-composer-popover border-border-menu bg-surface-menu rounded-theme-popover z-50 flex max-w-[95vw] flex-col overflow-hidden border shadow-lg outline-hidden"
+            className={cn(
+              'animate-composer-popover border-border-menu bg-surface-menu rounded-theme-popover z-50 flex max-w-[95vw] flex-col overflow-hidden border shadow-lg outline-hidden',
+              mobile && 'max-h-[var(--popover-available-height)]',
+            )}
           >
             {/* The whole row is the search target, not just the input: the icon
                 and the padding around it read as part of the field, so clicking
@@ -1462,9 +1516,9 @@ function Palette({
             <div
               onClick={(event) => {
                 event.stopPropagation();
-                inputRef.current?.focus();
+                inputRef.current?.focus({ preventScroll: true });
               }}
-              className="border-border-light flex cursor-text items-center gap-2 border-b px-3 py-2"
+              className="border-border-light flex shrink-0 cursor-text items-center gap-2 border-b px-3 py-2"
             >
               <Search className="text-text-secondary h-4 w-4 shrink-0" aria-hidden="true" />
               <input
@@ -1489,8 +1543,16 @@ function Palette({
                 onChange={(e) => setSearch(e.target.value)}
                 onKeyDown={handleKeyDown}
                 data-testid="composer-palette-search"
-                className="text-text-primary placeholder:text-text-secondary focus-visible:ring-focus-control w-full rounded-md border-0 bg-transparent text-sm shadow-none ring-0 focus:border-0 focus:ring-0 focus:outline-hidden focus-visible:ring-2 focus-visible:outline-hidden"
+                className="text-text-primary placeholder:text-text-secondary focus-visible:ring-focus-control w-full min-w-0 rounded-md border-0 bg-transparent text-sm shadow-none ring-0 focus:border-0 focus:ring-0 focus:outline-hidden focus-visible:ring-2 focus-visible:outline-hidden"
               />
+              {mobile && (
+                <Ariakit.PopoverDismiss
+                  onClick={(event) => event.stopPropagation()}
+                  render={<IconButton label={localize('com_ui_close')} size="md" />}
+                >
+                  <X className="size-4" aria-hidden="true" />
+                </Ariakit.PopoverDismiss>
+              )}
               <span id={helpId} className="sr-only">
                 {favoritesEnabled
                   ? localize('com_ui_composer_palette_help', { 0: FAVORITE_MODIFIER })
@@ -1515,47 +1577,60 @@ function Palette({
               className={cn(
                 'composer-palette-rows',
                 rows.length > 0 && 'p-1.5',
-                instant && 'composer-palette-instant',
+                (instant || mobile) && 'composer-palette-instant',
+                mobile && 'flex min-h-0 flex-col',
               )}
             >
-              {renderPaletteList != null ? (
-                renderPaletteList({
-                  listRef,
-                  rowCount: rows.length,
-                  rowHeight: measureRow,
-                  rowRenderer,
-                  height: Math.min(layout.height, LIST_MAX_HEIGHT),
-                  scrollToIndex: scrollToActive ? activeIndex : undefined,
-                  id: listId,
-                  ariaLabel: localize('com_ui_composer_palette'),
-                  className: cn(
-                    'focus:outline-hidden',
-                    layout.height > LIST_MAX_HEIGHT && 'composer-palette-scroll',
-                  ),
-                })
-              ) : (
-                /* The same grid the windowed list draws, with every row mounted. A presentational
+              {/* Size the virtualizer from the space left after the search bar, not from the
+                  unclipped list. Otherwise the last rows can be unreachable when scrolling. */}
+              <div
+                ref={mobile ? measureList : undefined}
+                className={mobile ? 'min-h-0' : undefined}
+                style={mobile ? { height: desiredListHeight } : undefined}
+              >
+                {renderPaletteList != null ? (
+                  renderPaletteList({
+                    listRef,
+                    rowCount: rows.length,
+                    rowHeight: measureRow,
+                    rowRenderer,
+                    height: listHeight,
+                    scrollToIndex: scrollToActive ? activeIndex : undefined,
+                    id: listId,
+                    ariaLabel: localize('com_ui_composer_palette'),
+                    className: cn(
+                      'focus:outline-hidden',
+                      layout.height > listHeight && 'composer-palette-scroll',
+                    ),
+                  })
+                ) : (
+                  /* The same grid the windowed list draws, with every row mounted. A presentational
                    scroller between the grid and its rows cannot be made transparent: it always
                    renders `aria-label` and `aria-readonly`, which only a grid may carry. */
-                <div
-                  id={listId}
-                  role="grid"
-                  aria-label={localize('com_ui_composer_palette')}
-                  aria-rowcount={rows.length}
-                  tabIndex={-1}
-                  style={{ height: Math.min(layout.height, LIST_MAX_HEIGHT) }}
-                  className={cn(
-                    'overflow-y-auto focus:outline-hidden',
-                    layout.height > LIST_MAX_HEIGHT && 'composer-palette-scroll',
-                  )}
-                >
-                  <div role="rowgroup">
-                    {rows.map((row, index) =>
-                      rowRenderer({ index, key: row.key, style: { height: rowHeight(row) } }),
+                  <div
+                    id={listId}
+                    role="grid"
+                    aria-label={localize('com_ui_composer_palette')}
+                    aria-rowcount={rows.length}
+                    tabIndex={-1}
+                    style={{ height: listHeight }}
+                    className={cn(
+                      'overflow-y-auto focus:outline-hidden',
+                      layout.height > listHeight && 'composer-palette-scroll',
                     )}
+                  >
+                    <div role="rowgroup">
+                      {rows.map((row, index) =>
+                        rowRenderer({
+                          index,
+                          key: row.key,
+                          style: { height: rowHeight(row, mobile) },
+                        }),
+                      )}
+                    </div>
                   </div>
-                </div>
-              )}
+                )}
+              </div>
             </div>
           </Ariakit.Popover>
         </Ariakit.PopoverProvider>
