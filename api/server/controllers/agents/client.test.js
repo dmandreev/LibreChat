@@ -1029,6 +1029,7 @@ describe('AgentClient - subagent parent persistence', () => {
     expect(registerParentPersistence).toHaveBeenCalledWith(
       'trusted-parent-scope',
       userMessagePromise,
+      undefined,
     );
     baseSend.mockRestore();
   });
@@ -1416,6 +1417,69 @@ describe('AgentClient - interrupt discovery persistence', () => {
     expect(stored).not.toContain('private-bridge');
     expect(stored).not.toContain('private-worker');
     expect(stored).not.toContain('private-session');
+  });
+
+  it('does not offer Always allow for a builder write that asks on each call', async () => {
+    const streamId = 'conversation-builder-allow-always';
+    const job = await GenerationJobManager.createJob(streamId, 'user-123', streamId);
+    const client = new AgentClient({
+      req: {
+        user: { id: 'user-123' },
+        body: { endpoint: EModelEndpoint.agents, agent_id: 'agent-123' },
+        config: {
+          endpoints: {
+            [EModelEndpoint.agents]: {
+              toolApproval: { enabled: true, allowAlways: true },
+              builder: { create: { fields: ['name', 'provider', 'model'] } },
+            },
+          },
+        },
+      },
+      res: {},
+      agent: {
+        id: 'agent-123',
+        endpoint: EModelEndpoint.openAI,
+        provider: EModelEndpoint.openAI,
+        model_parameters: { model: 'gpt-4' },
+      },
+      contentParts: [],
+      collectedUsage: [],
+      artifactPromises: [],
+    });
+    client.conversationId = streamId;
+    client.responseMessageId = 'response-builder-allow-always';
+    client.jobCreatedAt = job.createdAt;
+
+    const names = ['create_agent', 'search_mcp_github'];
+    await client.handleRunInterrupt(
+      {
+        getInterrupt: () => ({
+          interruptId: 'builder-interrupt',
+          threadId: streamId,
+          payload: {
+            type: 'tool_approval',
+            action_requests: names.map((name, i) => ({
+              name,
+              arguments: {},
+              tool_call_id: `tc${i}`,
+            })),
+            review_configs: names.map((name, i) => ({
+              action_name: name,
+              tool_call_id: `tc${i}`,
+              allowed_decisions: ['approve', 'reject'],
+            })),
+          },
+        }),
+        getDiscoveredTools: () => [],
+        getRunMessages: () => [],
+      },
+      streamId,
+    );
+
+    const paused = await GenerationJobManager.getJob(streamId);
+    expect(
+      paused?.metadata.pendingAction.payload.review_configs.map((config) => config.allow_always),
+    ).toEqual([undefined, true]);
   });
 
   it('makes the run context meta durable when the run pauses', async () => {
@@ -2255,6 +2319,7 @@ jest.mock('~/models', () => ({
   getMultiplier: jest.fn(),
   getFiles: jest.fn(),
   getMessages: jest.fn(),
+  saveMessage: jest.fn(),
   getRoleByName: jest.fn(),
   getUserMemories: jest.fn(),
   getFormattedMemories: jest.fn(),
@@ -4530,6 +4595,147 @@ describe('AgentClient - startup telemetry', () => {
       ]),
     );
   });
+});
+
+describe('AgentClient - protected completion without model admission', () => {
+  it.each(['success', 'policy denial', 'halt', 'stream error', 'hidden error', 'abort'])(
+    'settles private-text persistence after %s',
+    async (outcome) => {
+      const api = jest.requireActual('@librechat/api');
+      const { getFiles, saveMessage } = require('~/models');
+      const original = 'Contact fixture@example.invalid';
+      const filters = {
+        messages: {
+          pii: {
+            action: 'redact',
+            fields: ['text'],
+            starterPatterns: [],
+            customPatterns: [
+              {
+                id: 'fixture',
+                label: 'Fixture',
+                regex: 'fixture@example[.]invalid',
+                category: 'email',
+              },
+            ],
+          },
+        },
+      };
+      const req = {
+        path: '/',
+        user: { id: 'user-123' },
+        body: { text: original, clientRequestId: 'protected-completion' },
+        config: { filters, memory: { disabled: true } },
+      };
+      const next = jest.fn();
+      api.createPrivateTextIngress({
+        getFilters: () => filters,
+        getLegacyPii: () => undefined,
+        getKey: () => 'ab'.repeat(32),
+      })(req, { status: jest.fn().mockReturnThis(), json: jest.fn() }, next);
+      expect(next).toHaveBeenCalledTimes(1);
+      expect(req.body.text).not.toContain('fixture@example.invalid');
+
+      const contentParts = [];
+      const client = new AgentClient({
+        req,
+        res: {},
+        endpoint: EModelEndpoint.agents,
+        agent: {
+          id: 'agent-123',
+          provider: Providers.OPENAI,
+          model_parameters: { model: 'gpt-4' },
+          hide_sequential_outputs: true,
+        },
+        contentParts,
+        eventHandlers: {},
+        collectedUsage: [],
+        artifactPromises: [],
+      });
+      client.skipSaveConvo = true;
+      client.shouldSummarize = false;
+      client.maxContextTokens = 4096;
+      client.loadHistory = jest.fn().mockResolvedValue([]);
+      getFiles.mockResolvedValue([]);
+      mockFormatInstructions.mockResolvedValue('');
+      mockIsHITLEnabled.mockReturnValue(false);
+      saveMessage.mockReset().mockImplementation(async (_ctx, message, metadata) => ({
+        ...message,
+        privacyRevision: metadata?.privateText?.revision,
+      }));
+
+      const controller = new AbortController();
+      const onStart = jest.fn();
+      const sideEffect = jest.fn();
+      const auxiliary = api.requirePrivateTextAdmission(req).then(sideEffect, () => {});
+      const processStream = jest.fn(async (_input, config) => {
+        expect(saveMessage).not.toHaveBeenCalled();
+        expect(onStart).not.toHaveBeenCalled();
+        if (outcome === 'policy denial') {
+          // Exercise the real pre-model admission rejection, even if the stream resolves.
+          config.callbacks[0].reject();
+        } else if (outcome === 'stream error') {
+          throw new Error('Fixture stream failure');
+        } else if (outcome === 'hidden error') {
+          contentParts.push({ type: ContentTypes.ERROR, error: 'Fixture stream error' });
+        } else if (outcome === 'abort') {
+          controller.abort();
+        }
+        contentParts.push({ type: ContentTypes.TEXT, text: 'Local response' });
+      });
+      mockCreateRun.mockResolvedValueOnce({
+        processStream,
+        getHaltReason: () => (outcome === 'halt' ? 'prompt_denied' : undefined),
+      });
+      const getReqData = jest.fn();
+      const result = client.sendMessage(req.body.text, {
+        user: req.user.id,
+        parentMessageId: Constants.NO_PARENT,
+        abortController: controller,
+        getReqData,
+        onStart,
+      });
+
+      if (outcome === 'success') {
+        await expect(result).resolves.toMatchObject({ isCreatedByUser: false });
+        const writes = saveMessage.mock.calls.filter(([, message]) => message.isCreatedByUser);
+        expect(writes).toHaveLength(1);
+        const [, message, metadata] = writes[0];
+        expect(message.text).toBe(req.body.text);
+        expect(metadata.privateText).toEqual({
+          envelope: expect.stringMatching(/^v1:/),
+          revision: expect.any(String),
+        });
+        expect(JSON.stringify(writes)).not.toContain('fixture@example.invalid');
+        expect(onStart).toHaveBeenCalledTimes(1);
+        expect(onStart).toHaveBeenCalledWith(
+          expect.objectContaining({ privacyRevision: metadata.privateText.revision }),
+          expect.any(String),
+          true,
+        );
+        expect(saveMessage.mock.invocationCallOrder[0]).toBeLessThan(
+          onStart.mock.invocationCallOrder[0],
+        );
+        await expect(api.requirePrivateTextAdmission(req)).rejects.toMatchObject({
+          code: 'content_filter_block',
+        });
+      } else {
+        await expect(result).rejects.toMatchObject({ code: 'content_filter_block' });
+        expect(saveMessage).not.toHaveBeenCalled();
+        expect(onStart).not.toHaveBeenCalled();
+        const [{ userMessagePromise }] = getReqData.mock.calls.find(
+          ([data]) => data.userMessagePromise,
+        );
+        await expect(userMessagePromise).resolves.toEqual({});
+        const recovery = jest.fn();
+        await api.savePrivateTextErrorTurn(req, new Error('Fixture recovery'), recovery);
+        expect(recovery).not.toHaveBeenCalled();
+      }
+      expect(processStream).toHaveBeenCalledTimes(1);
+      await auxiliary;
+      expect(sideEffect).not.toHaveBeenCalled();
+    },
+  );
 });
 
 describe('AgentClient - titleConvo', () => {
@@ -10636,66 +10842,91 @@ describe('AgentClient - titleConvo', () => {
       },
     );
 
-    it.each([false, true])(
-      'applies policy through useMemory, the real processor, and Run.create (temporary=%s)',
-      async (isTemporary) => {
-        const { Run } = require('@librechat/agents');
-        const { HumanMessage } = require('@librechat/agents/langchain/messages');
-        const originalEnv = process.env;
-        process.env = {
-          ...originalEnv,
-          LANGFUSE_PUBLIC_KEY: 'pk-synthetic',
-          LANGFUSE_SECRET_KEY: 'sk-synthetic',
-          LANGFUSE_BASE_URL: 'https://central.example.com',
-          LANGFUSE_TRACING_ENABLED: 'true',
-          LANGFUSE_SAMPLE_RATE: '1',
-          LANGFUSE_FANOUT_ENABLED: 'false',
-          TENANT_ISOLATION_STRICT: 'false',
+    it('creates no memory processor for a temporary turn through useMemory', async () => {
+      const { Run } = require('@librechat/agents');
+      const create = jest.spyOn(Run, 'create');
+      try {
+        mockReq.body = { isTemporary: true };
+        mockCheckAccess.mockResolvedValue(true);
+        mockInitializeAgent.mockResolvedValue({ ...mockAgent });
+        mockCreateMemoryProcessor.mockImplementation(
+          jest.requireActual('@librechat/api').createMemoryProcessor,
+        );
+        client = new AgentClient({ ...mockOptions, endpoint: EModelEndpoint.agents });
+        client.conversationId = 'convo-123';
+        client.responseMessageId = 'response-123';
+
+        await client.useMemory();
+
+        expect(mockCreateMemoryProcessor).toHaveBeenCalledWith(
+          expect.objectContaining({ isTemporary: true }),
+        );
+        expect(client.processMemory).toBeUndefined();
+        await expect(client.runMemory([])).resolves.toBeUndefined();
+        expect(create).not.toHaveBeenCalled();
+      } finally {
+        create.mockRestore();
+        mockCreateMemoryProcessor.mockReset();
+      }
+    });
+
+    it('applies policy through useMemory, the real processor, and Run.create for a normal turn', async () => {
+      const { Run } = require('@librechat/agents');
+      const { HumanMessage } = require('@librechat/agents/langchain/messages');
+      const originalEnv = process.env;
+      process.env = {
+        ...originalEnv,
+        LANGFUSE_PUBLIC_KEY: 'pk-synthetic',
+        LANGFUSE_SECRET_KEY: 'sk-synthetic',
+        LANGFUSE_BASE_URL: 'https://central.example.com',
+        LANGFUSE_TRACING_ENABLED: 'true',
+        LANGFUSE_SAMPLE_RATE: '1',
+        LANGFUSE_FANOUT_ENABLED: 'false',
+        TENANT_ISOLATION_STRICT: 'false',
+      };
+      const create = jest.spyOn(Run, 'create').mockResolvedValue({
+        processStream: jest.fn().mockResolvedValue('done'),
+      });
+      try {
+        mockReq.body = { isTemporary: false };
+        mockReq.user.email = 'memory@example.com';
+        mockReq.config.langfuse = {
+          trace: {
+            userIdField: 'email',
+            conversationMetadataFields: ['conversationId', 'endpoint', 'model', 'provider'],
+          },
         };
-        const create = jest.spyOn(Run, 'create').mockResolvedValue({
-          processStream: jest.fn().mockResolvedValue('done'),
+        mockCheckAccess.mockResolvedValue(true);
+        mockInitializeAgent.mockResolvedValue({ ...mockAgent });
+        mockCreateMemoryProcessor.mockImplementation(
+          jest.requireActual('@librechat/api').createMemoryProcessor,
+        );
+        client = new AgentClient({ ...mockOptions, endpoint: EModelEndpoint.agents });
+        client.conversationId = 'convo-123';
+        client.responseMessageId = 'response-123';
+
+        await client.useMemory();
+        await client.processMemory([new HumanMessage('Synthetic memory input')]);
+
+        expect(create).toHaveBeenCalledTimes(1);
+        const run = create.mock.calls[0][0];
+        expect(run.langfuse).toMatchObject({
+          userId: 'memory@example.com',
+          deterministicTraceId: false,
+          metadata: {
+            'librechat.conversation.id': 'convo-123',
+            'librechat.endpoint': EModelEndpoint.agents,
+            'librechat.model': 'gpt-4',
+            'librechat.provider': EModelEndpoint.openAI,
+          },
         });
-        try {
-          mockReq.body = { isTemporary };
-          mockReq.user.email = 'memory@example.com';
-          mockReq.config.langfuse = {
-            trace: {
-              userIdField: 'email',
-              conversationMetadataFields: ['conversationId', 'endpoint', 'model', 'provider'],
-            },
-          };
-          mockCheckAccess.mockResolvedValue(true);
-          mockInitializeAgent.mockResolvedValue({ ...mockAgent });
-          mockCreateMemoryProcessor.mockImplementation(
-            jest.requireActual('@librechat/api').createMemoryProcessor,
-          );
-          client = new AgentClient({ ...mockOptions, endpoint: EModelEndpoint.agents });
-          client.conversationId = 'convo-123';
-          client.responseMessageId = 'response-123';
-
-          await client.useMemory();
-          await client.processMemory([new HumanMessage('Synthetic memory input')]);
-
-          expect(create).toHaveBeenCalledTimes(1);
-          const run = create.mock.calls[0][0];
-          expect(run.langfuse).toMatchObject({
-            userId: 'memory@example.com',
-            deterministicTraceId: false,
-            metadata: {
-              'librechat.conversation.id': 'convo-123',
-              'librechat.endpoint': EModelEndpoint.agents,
-              'librechat.model': 'gpt-4',
-              'librechat.provider': EModelEndpoint.openAI,
-            },
-          });
-          expect(run.langfuse.enabled === false).toBe(isTemporary);
-        } finally {
-          process.env = originalEnv;
-          create.mockRestore();
-          mockCreateMemoryProcessor.mockReset();
-        }
-      },
-    );
+        expect(run.langfuse.enabled).not.toBe(false);
+      } finally {
+        process.env = originalEnv;
+        create.mockRestore();
+        mockCreateMemoryProcessor.mockReset();
+      }
+    });
 
     it('should bind memory processing to the current generation epoch', async () => {
       mockReq._resumableStreamId = 'convo-123';
@@ -11501,6 +11732,32 @@ describe('AgentClient - resumeCompletion content protection', () => {
         },
       ]);
     require('~/models').getFiles.mockReset().mockResolvedValue([]);
+  });
+
+  it('rebuilds cyclic handoffs without promoting subagents to graph roots', async () => {
+    mockGetAgentCheckpointer.mockResolvedValue({
+      getTuple: jest.fn().mockResolvedValue({
+        checkpoint: { channel_values: { messages: [] } },
+      }),
+    });
+    const resume = jest.fn().mockResolvedValue(undefined);
+    mockCreateRun.mockResolvedValue({ resume, getCalibrationRatio: jest.fn(() => 0) });
+    const context = makeContext(undefined);
+    const primary = context.options.agent;
+    const handoff = { ...primary, id: 'agent-handoff' };
+    primary.edges = [
+      { from: primary.id, to: handoff.id },
+      { from: handoff.id, to: primary.id },
+    ];
+    primary.subagentAgentConfigs = [{ ...handoff, id: 'agent-subagent' }];
+    context.agentConfigs.set(handoff.id, handoff);
+
+    await AgentClient.prototype.resumeCompletion.call(context, { resumeValue: {} });
+
+    const { agents } = mockCreateRun.mock.calls[0][0];
+    expect(agents.map(({ id }) => id)).toEqual([primary.id, handoff.id]);
+    expect(AgentClient.getStartingAgentIds(agents)).toEqual([primary.id]);
+    expect(resume).toHaveBeenCalledTimes(1);
   });
 
   it('blocks checkpoint user content before rebuilding the run', async () => {

@@ -12,7 +12,12 @@ const passport = require('passport');
 const compression = require('compression');
 const cookieParser = require('cookie-parser');
 const mongoSanitize = require('express-mongo-sanitize');
-const { logger, runAsSystem, createRoleChangeSource } = require('@librechat/data-schemas');
+const {
+  logger,
+  runAsSystem,
+  createRoleChangeSource,
+  createGenerationFenceStorage,
+} = require('@librechat/data-schemas');
 const { CacheKeys } = require('librechat-data-provider');
 const getLogStores = require('~/cache/getLogStores');
 const {
@@ -32,6 +37,7 @@ const {
   handleJsonParseError,
   excludeRumBodyParser,
   GenerationJobManager,
+  createFixedDrainRecorder,
   QUERY_DEVTOOLS_HEADER,
   createStreamServices,
   createCompactionRetirement,
@@ -49,6 +55,8 @@ const {
   loadToolApprovalHooks,
   maybeInjectQueryDevtoolsBootstrap,
   injectConfiguredFooterBootstrap,
+  injectSidebarBootstrap,
+  injectBrand,
   injectColorModeHandoff,
   readBundledThemeBoot,
   createDeploymentThemeShell,
@@ -75,6 +83,7 @@ const {
   createAgentEventTerminalHandler,
   createScheduleWriteGate,
   startCodeEnvironmentLifecycleReconciler,
+  startMeiliRetention,
   waitForKeyvRedisClient,
   warnOnUnreachableDeliveryPaths,
   createCodeApiUploadRegistry,
@@ -120,6 +129,7 @@ const {
   stopChannelCleanup,
 } = require('./services/Channels');
 const { resumeAgentEventDetachedAction } = require('./services/Agents/detachedActionResume');
+const { promoteInterruptedRunSteers } = require('./controllers/agents/promotion');
 const subscriptionRuns = require('./services/Events/reconcile');
 const redeliveries = require('./services/Events/redeliver');
 const renewals = require('./services/Events/renew');
@@ -130,6 +140,7 @@ const { startExpiredFileSweep } = require('./services/Files/process');
 const { checkMigrations } = require('./services/start/migration');
 const optionalJwtAuth = require('./middleware/optionalJwtAuth');
 const initializeMCPs = require('./services/initializeMCPs');
+const { getAccessibleMCPServers } = require('./services/MCP');
 const { configureSubagentTaskRouting } = require('./services/Endpoints/agents/subagentThreadStore');
 const { configureTitleStream } = require('./services/Endpoints/agents/titles');
 const configureSocialLogins = require('./socialLogins');
@@ -175,7 +186,12 @@ const configureGenerationStreams = () => {
   const streamServices = createStreamServices();
   GenerationJobManager.configure({
     ...streamServices,
+    generationFence: createGenerationFenceStorage(mongoose),
     retireCompaction: createCompactionRetirement(agentEventMethods),
+    recordFixedDrain: createFixedDrainRecorder(agentEventMethods.recordFixedScheduleDrain, {
+      getJob: (streamId) => streamServices.jobStore.getJob(streamId),
+      recordPause: agentEventMethods.recordFixedSchedulePause,
+    }),
     cleanupOnComplete: !isEnabled(process.env.STREAM_KEEP_COMPLETED_JOBS),
   });
   GenerationJobManager.setApprovalExpiredHandler(recordExpiredScheduleApproval);
@@ -185,6 +201,7 @@ const configureGenerationStreams = () => {
       resumeDetachedAction: resumeAgentEventDetachedAction,
     }),
   );
+  GenerationJobManager.setInterruptedGenerationHandler(promoteInterruptedRunSteers);
   GenerationJobManager.initialize();
   // Stop active generations and close their SSE streams while the HTTP server drains.
   registerShutdownTask(
@@ -281,6 +298,15 @@ const startServer = async () => {
   await initializeFavorites(await loadCustomConfig(false, { storageSelection: true }));
   registerShutdownTask('favorites persistence', closeFavorites, { priority: -100 });
   const appConfig = await getAppConfig({ baseOnly: true });
+  registerShutdownTask(
+    'Meili retention',
+    startMeiliRetention(appConfig?.config?.meiliRetention, {
+      env: process.env,
+      indexes: mongoose.models,
+      locks: agentEventMethods,
+      logger,
+    }),
+  );
   registerShutdownTask(
     'playground history recovery',
     startPlaygroundRecovery(
@@ -384,6 +410,9 @@ const startServer = async () => {
     customFooter: process.env.CUSTOM_FOOTER,
     landingFooter: appConfig?.interfaceConfig?.landingFooter,
   });
+
+  indexHTML = injectSidebarBootstrap(indexHTML, appConfig?.interfaceConfig);
+  indexHTML = injectBrand(indexHTML, appConfig?.interfaceConfig?.logo);
 
   indexHTML = injectColorModeHandoff(indexHTML, appConfig.interfaceConfig?.colorModeFromUrl);
   const indexShell = createDeploymentThemeShell(
@@ -536,7 +565,6 @@ const startServer = async () => {
   app.use('/api/balance', routes.balance);
   app.use('/api/models', routes.models);
   app.use('/api/config', preAuthTenantMiddleware, optionalJwtAuth, routes.config);
-  app.use('/api/assistants', routes.assistants);
   app.use('/api/files', await routes.files.initialize());
   app.use(
     '/images/',
@@ -550,6 +578,10 @@ const startServer = async () => {
   app.use('/api/agents/chat', rejectChatStartsUntilReady);
   /** Before `/api/agents`, whose `/:id` routes would otherwise read `events` as an agent id. */
   app.use('/api/agents/events', routes.events);
+  app.use(
+    '/api/agents/session-handoff',
+    require('./routes/agents/sessionHandoff')(rejectChatStartsUntilReady),
+  );
   app.use('/api/agents', routes.agents);
   app.use('/api/channels', routes.channels);
   app.use('/api/banner', routes.banner);
@@ -628,6 +660,8 @@ const startServer = async () => {
       initializeBackgroundResponses(server.address());
       await initializeAgentTriggerService({
         address: server.address(),
+        getAccessibleMCPServers,
+        completionSettleMs: appConfig?.endpoints?.agents?.backgroundTasks?.completionSettleMs,
         completionResultBatchSize:
           appConfig?.endpoints?.agents?.backgroundTasks?.completionResultBatchSize,
         completionReceiptBatching:

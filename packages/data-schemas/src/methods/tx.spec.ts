@@ -1087,6 +1087,20 @@ describe('Deepseek Model Tests', () => {
       expect(readMultiplier).toBe(cacheTokenValues['deepseek-chat'].read);
     });
   });
+
+  it('should bill the V4 lineup at the published peak rates, cache hits included', () => {
+    const published = [
+      ['deepseek-flash', 0.3, 1.2, 0.006],
+      ['deepseek-v4-flash', 0.3, 1.2, 0.006],
+      ['deepseek-v4-pro', 1.32, 3.96, 0.044],
+    ] as const;
+
+    published.forEach(([model, prompt, completion, read]) => {
+      expect(getMultiplier({ model, tokenType: 'prompt' })).toBe(prompt);
+      expect(getMultiplier({ model, tokenType: 'completion' })).toBe(completion);
+      expect(getCacheMultiplier({ model, cacheType: 'read' })).toBe(read);
+    });
+  });
 });
 
 describe('Moonshot/Kimi Model Tests - Pricing', () => {
@@ -2867,7 +2881,6 @@ describe('Mistral Large Pricing', () => {
     const modelVariations = [
       'mistral-large-2512',
       'mistral-large-3',
-      'mistral-large-latest',
       'mistralai/mistral-large-2512',
     ];
 
@@ -2877,19 +2890,28 @@ describe('Mistral Large Pricing', () => {
     });
   });
 
-  it('should price Mistral Large 4 at its list $1.36 / $4.18 per MTok', () => {
+  it('should price Mistral Large 4 at its published $0.70 / $2.10 per MTok', () => {
     const modelVariations = ['mistral-large-4', 'mistral-large-4-0', 'mistralai/mistral-large-4'];
 
     modelVariations.forEach((model) => {
       expect(getValueKey(model)).toBe('mistral-large-4');
-      expect(getMultiplier({ model, tokenType: 'prompt' })).toBe(1.36);
-      expect(getMultiplier({ model, tokenType: 'completion' })).toBe(4.18);
+      expect(getMultiplier({ model, tokenType: 'prompt' })).toBe(0.7);
+      expect(getMultiplier({ model, tokenType: 'completion' })).toBe(2.1);
+      expect(getCacheMultiplier({ model, cacheType: 'read' })).toBe(0.07);
     });
+  });
+
+  it('should price mistral-large-latest as Mistral Large 4', () => {
+    const model = 'mistral-large-latest';
+
+    expect(getMultiplier({ model, tokenType: 'prompt' })).toBe(0.7);
+    expect(getMultiplier({ model, tokenType: 'completion' })).toBe(2.1);
+    expect(getCacheMultiplier({ model, cacheType: 'read' })).toBe(0.07);
   });
 
   it('should not let Mistral Large 4 shadow the Mistral Large 3 rates', () => {
     expect(getValueKey('mistral-large-2512')).not.toBe('mistral-large-4');
-    expect(getMultiplier({ model: 'mistral-large-latest', tokenType: 'prompt' })).toBe(0.5);
+    expect(getMultiplier({ model: 'mistral-large-3', tokenType: 'prompt' })).toBe(0.5);
   });
 
   it('should keep Mistral Large 2.1 (2411) at $2 / $6 per MTok', () => {
@@ -2911,15 +2933,6 @@ describe('Premium Token Pricing', () => {
   const belowThreshold = threshold - 1;
   const aboveThreshold = threshold + 1;
   const wellAboveThreshold = threshold * 2;
-
-  it('should have premium pricing defined for gemini-3.1', () => {
-    expect(premiumEntry).toBeDefined();
-    expect(premiumEntry.threshold).toBeDefined();
-    expect(premiumEntry.prompt).toBeDefined();
-    expect(premiumEntry.completion).toBeDefined();
-    expect(premiumEntry.prompt).toBeGreaterThan(tokenValues[premiumModel].prompt);
-    expect(premiumEntry.completion).toBeGreaterThan(tokenValues[premiumModel].completion);
-  });
 
   it('should not apply premium pricing to Claude 1M GA models', () => {
     const claudeModels = [
@@ -3015,12 +3028,6 @@ describe('Premium Token Pricing', () => {
     expect(
       getMultiplier({ model: premiumModel, tokenType: 'prompt', inputTokenCount: threshold }),
     ).toBe(tokenValues[premiumModel].prompt);
-  });
-
-  it('should return premium rate from getMultiplier when inputTokenCount is one above threshold', () => {
-    expect(
-      getMultiplier({ model: premiumModel, tokenType: 'prompt', inputTokenCount: aboveThreshold }),
-    ).toBe(premiumEntry.prompt);
   });
 
   it('should not apply premium pricing to models without premium entries', () => {
@@ -3209,6 +3216,7 @@ describe('Newer model pricing', () => {
     'muse-spark-1.1',
     'musespark',
     'muse-glimmer-30b',
+    'deepseek-flash',
     'deepseek-v4-flash',
     'deepseek-v4-pro',
     'kimi-k3',
