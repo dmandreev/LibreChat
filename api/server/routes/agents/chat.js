@@ -2,6 +2,7 @@ const express = require('express');
 const { logger } = require('@librechat/data-schemas');
 const {
   createMessageFilterPii,
+  rejectSessionBudgetModeration,
   getPreinspectedPrivateText,
   reportLocatorTraversalFailure,
   generateCheckAccess,
@@ -11,28 +12,36 @@ const {
   GenerationJobManager,
   getSafeErrorMetadata,
   validateChatMessageIds,
+  rejectClientOrigin,
   admitAssistantRequest,
   createOpenIDTokenRefresh,
+  createQueuedSessionMiddleware,
+  createKeyRunResume,
 } = require('@librechat/api');
 const { PermissionTypes, Permissions, PermissionBits } = require('librechat-data-provider');
 const {
   moderateText,
   // validateModel,
-  validateConvoAccess,
+  validateChatConvoAccess,
   buildEndpointOption,
   canAccessAgentFromBody,
 } = require('~/server/middleware');
+const { getAccessibleMCPServers } = require('~/server/services/MCP');
 const { createOpenIDSessionTokenProvider } = require('~/server/services/OpenIDSessionRefresh');
+const { negotiateExistingGenerationProtocol } = require('~/server/controllers/agents/protocol');
 const { initializeClient } = require('~/server/services/Endpoints/agents');
+const backgroundSignIn = require('~/server/services/BackgroundSignIn');
 const guardSubagentThreadTurn = require('~/server/middleware/validate/subagentThreadTurn');
 const AgentController = require('~/server/controllers/agents/request');
 const ResumeController = require('~/server/controllers/agents/resume');
 const addTitle = require('~/server/services/Endpoints/agents/title');
+const balance = require('~/server/services/Agents/balance');
 const {
   getFiles,
   getRoleByName,
   getAgentWithVersionCount,
   getFixedScheduleJob,
+  getQueuedOpenIDSession,
 } = require('~/models');
 
 const router = express.Router();
@@ -59,6 +68,7 @@ const restoreResumeContext = createChatResumeContext({
     logger.warn('[agents/chat] Failed to restore resume context', getSafeErrorMetadata(error)),
 });
 
+router.use(rejectClientOrigin);
 router.use(admitAssistantRequest);
 router.use(validateChatMessageIds);
 router.use(restoreResumeContext);
@@ -71,14 +81,24 @@ router.use(
     getFiles,
   }),
 );
+router.use(rejectSessionBudgetModeration(process.env));
 router.use(moderateText);
 router.use(checkAgentAccess);
 router.use(checkAgentResourceAccess);
-router.use(validateConvoAccess);
+router.use(validateChatConvoAccess);
 router.use(guardSubagentThreadTurn);
+router.use(
+  createQueuedSessionMiddleware({
+    getKey: () => process.env.CREDS_KEY,
+    getQueuedOpenIDSession,
+    createOpenIDSessionTokenProvider,
+  }),
+);
+router.use(backgroundSignIn.attach);
 router.use(buildEndpointOption);
 router.use(
   createOpenIDTokenRefresh({
+    getAccessibleMCPServers,
     createOpenIDSessionTokenProvider,
     getAgent: getAgentWithVersionCount,
   }),
@@ -101,7 +121,15 @@ const resumeController = async (req, res, next) => {
  * @access Private
  * @returns {void}
  */
-router.post('/resume', resumeController);
+router.post(
+  '/resume',
+  createKeyRunResume(GenerationJobManager),
+  balance.admitResume({
+    jobs: GenerationJobManager,
+    getProtocol: negotiateExistingGenerationProtocol,
+    resume: resumeController,
+  }),
+);
 
 /**
  * @route POST / (regular endpoint)

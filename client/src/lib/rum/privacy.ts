@@ -19,8 +19,18 @@ type SpanAttributes = Parameters<
 >[0];
 
 const AUTH_ROUTE = /\/(?:login|register|forgot-password|reset-password|verify|oauth)(?:\/|$)/i;
+/** rrweb records the address of a frame it cannot read as `rr_src`, exactly as the page wrote it. */
 const URL_ATTRIBUTE =
-  /^(?:data-)?(?:href|src|url|uri|action|formaction|poster|cite|background|data|xlink:href)$/i;
+  /^(?:data-|rr_)?(?:href|src|url|uri|action|formaction|poster|cite|background|data|xlink:href)$/i;
+/** An artifact's address holds a signed token in its path, and whoever has it can read the artifact. */
+const ARTIFACT_TOKEN = /\/exhibit\/[\w-]+\.[\w-]{43}(?=\/|$)/;
+/** The id in the address of an artifact's public link is the link's secret. */
+const PUBLIC_LINK = /\/share\/artifact\/[^/?#]+/;
+
+const withoutSecrets = (path: string): string =>
+  path
+    .replace(ARTIFACT_TOKEN, '/exhibit/redacted')
+    .replace(PUBLIC_LINK, '/share/artifact/redacted');
 const URL_SPAN_ATTRIBUTE = /url|uri|href|referr?er|^http\.target$|location/i;
 const HEADER_SPAN_ATTRIBUTE = /^http\.(?:request|response)\.header\.(.+)$/i;
 const CREDENTIAL_HEADER = /authorization|cookie|apikey|token|signature|dpop/i;
@@ -32,12 +42,15 @@ const PRODUCT_HEADERS = new Set(
 );
 const BODY_SPAN_ATTRIBUTE = /^http\.(?:request|response)\.body$/i;
 const CREDENTIAL_ROUTES = [
-  /\/api\/schedules\/runs\/[^/]+\/(?:pause|stop)\/?$/i,
+  /\/api\/schedules\/runs\/[^/]+\/(?:pause|stop|stream)\/?$/i,
   // Private fixed-run replay carries owner-only text even with network body capture enabled.
   /\/api\/agents\/chat\/fixed\/dispatch\/?$/i,
   /\/api\/agents\/chat\/fixed\/stream\/[^/]+\/?$/i,
   /\/oauth\/(?:google|facebook|openid|github|discord|apple|saml)(?:\/callback)?\/?$/i,
   /\/api\/(?:auth|keys|api-keys)(?:\/|$)/i,
+  // The current user's profile: email, name, username and provider ids.
+  // Express also serves it with a doubled trailing slash, as /api/user//.
+  /\/api\/user\/{0,2}$/i,
   /\/api\/user\/(?:verify|email)(?:\/|$)/i,
   /\/api\/user\/(?:plugins|delete)\/?$/i,
   /\/api\/admin\/(?:login|oauth|config)(?:\/|$)/i,
@@ -54,9 +67,12 @@ const CREDENTIAL_ROUTES = [
   /\/api\/mcp\/(?:oauth|servers)(?:\/|$)/i,
   /\/api\/mcp\/[^/]+\/oauth(?:\/|$)/i,
   /\/api\/mcp\/ciba(?:\/|$)/i,
+  // What the user saved for a server, such as an account or workspace name.
+  /\/api\/mcp\/[^/]+\/auth-values\/?$/i,
   /\/api\/actions\/[^/]+\/oauth(?:\/|$)/i,
   /\/api\/agents\/actions(?:\/|$)/i,
   /\/api\/pull-requests\/oauth(?:\/|$)/i,
+  /\/api\/integrations\/(?:oauth|[^/]+\/connect)(?:\/|$)/i,
   /\/api\/code-environments\/pairings\/?$/i,
   /\/api\/code-environments\/setup\/(?:start|poll|cancel|complete)\/?$/i,
   /\/api\/channels\/discord\/(?:apps|connect|oauth\/callback|control\/\d+\/interaction)\/?$/i,
@@ -64,24 +80,63 @@ const CREDENTIAL_ROUTES = [
   /\/api\/channels\/workspaces\/connect\/?$/i,
   /\/api\/channels\/links\/(?:preview|accept)\/?$/i,
   /\/api\/agents\/[^/]+\/channels\/[^/]+\/?$/i,
+  // Answers with the signed address of an artifact, which is enough to read it.
+  /\/api\/artifacts\/[^/]+\/versions\/[^/]+\/view\/?$/i,
+  // The same for one that is shown inside another. The request holds what it is exchanged for.
+  /\/api\/artifacts\/embeds\/?$/i,
+  /\/api\/share\/artifact\/[^/]+\/embeds\/?$/i,
+  /\/api\/share\/[^/]+\/artifacts\/embeds\/?$/i,
+  // A report holds what the page says, which can include that address. The server removes it later.
+  /\/api\/artifacts\/[^/]+\/versions\/[^/]+\/report\/?$/i,
+  // What a live artifact reads for a person, and what it asks them.
+  /\/api\/artifacts\/[^/]+\/versions\/[^/]+\/(?:calls|consent)\/?$/i,
+  // The id of a public link is its address: anyone who has it can open the artifact. A change
+  // sends the id it saw, and every answer, also a conflict, carries the link.
+  /\/api\/artifacts\/[^/]+\/link\/?$/i,
+  // A visitor's answer holds the signed address of the artifact, as does that of a shared chat.
+  /\/api\/share\/artifact\/[^/]+\/?$/i,
+  /\/api\/share\/[^/]+\/artifacts\/[^/]+\/versions\/[^/]+\/?$/i,
 ];
+
+const SEARCH_BODY_ROUTE = /\/api\/(?:messages|convos)\/{0,2}$/i;
+
+function requestUrl(attributes: SpanAttributes): URL | undefined {
+  const value = attributes['http.url'];
+  if (typeof value !== 'string') return;
+  try {
+    return new URL(value, 'https://librechat.invalid');
+  } catch {
+    return;
+  }
+}
+
+function decodedPath(url: URL): string {
+  try {
+    return decodeURIComponent(url.pathname);
+  } catch {
+    return url.pathname;
+  }
+}
 
 /** Match the request URL, not the current page, so buffered auth calls stay protected. */
 export function isCredentialRequest(attributes: SpanAttributes): boolean {
-  const requestUrl = attributes['http.url'];
-  if (typeof requestUrl !== 'string') return false;
-  try {
-    let pathname = new URL(requestUrl, 'https://librechat.invalid').pathname;
-    try {
-      pathname = decodeURIComponent(pathname);
-    } catch {
-      // A malformed parameter must not hide an otherwise recognizable credential route.
-    }
-    // A deployment can mount LibreChat below a base path before these route segments.
-    return CREDENTIAL_ROUTES.some((route) => route.test(pathname));
-  } catch {
-    return false;
+  const url = requestUrl(attributes);
+  if (!url) return false;
+  const path = decodedPath(url);
+  return CREDENTIAL_ROUTES.some((route) => route.test(path));
+}
+
+/** Classify before URL sanitization removes the search key. */
+export function withholdNetworkBody(attributes: SpanAttributes): boolean {
+  const url = requestUrl(attributes);
+  if (!url) return false;
+  const path = decodedPath(url);
+  if (CREDENTIAL_ROUTES.some((route) => route.test(path))) return true;
+  if (!SEARCH_BODY_ROUTE.test(path)) return false;
+  for (const key of url.searchParams.keys()) {
+    if (key === 'search' || key.startsWith('search[')) return true;
   }
+  return false;
 }
 
 export function isReplayRouteAllowed(pathname: string): boolean {
@@ -92,7 +147,10 @@ export function isReplayRouteAllowed(pathname: string): boolean {
   }
 }
 
-/** Preserve URL origin/path while dropping query strings, fragments and URL credentials. */
+/**
+ * Preserve URL origin/path while dropping query strings, fragments, URL credentials, the tokens
+ * of artifact addresses and the ids of artifacts' public links.
+ */
 export function sanitizeTelemetryUrl(value: string): string {
   const trimmed = value.trim();
   if (/^(?:data|javascript):/i.test(trimmed)) return '[redacted]';
@@ -102,8 +160,10 @@ export function sanitizeTelemetryUrl(value: string): string {
     url.hash = '';
     url.username = '';
     url.password = '';
+    url.pathname = withoutSecrets(url.pathname);
     if (trimmed.startsWith('//')) return `//${url.host}${url.pathname}`;
-    return /^[a-z][a-z\d+.-]*:/i.test(trimmed) ? url.href : trimmed.split(/[?#]/, 1)[0];
+    if (/^[a-z][a-z\d+.-]*:/i.test(trimmed)) return url.href;
+    return withoutSecrets(trimmed.split(/[?#]/, 1)[0]);
   } catch {
     return '[redacted]';
   }
@@ -164,10 +224,15 @@ function sanitizeNodes(root: SnapshotNode): void {
     if (!node) continue;
     if ('attributes' in node) sanitizeAttributes(node.attributes);
     if ('childNodes' in node) pending.push(...node.childNodes);
+    // The recorder does not mark which text is CSS. Page text is masked before it gets here.
     if (node.type === 3) {
       node.textContent = redactCibaText(sanitizeUrlReferences(node.textContent));
     }
   }
+}
+
+function sanitizeRules(rules: { rule: string }[] = []): void {
+  for (const entry of rules) entry.rule = redactCibaText(sanitizeUrlReferences(entry.rule));
 }
 
 /** Runs inside rrweb before its event is serialized, chunked or queued by the recorder. */
@@ -197,10 +262,15 @@ export function sanitizeReplayEvent(event: ReplayEvent, pathname: string): Repla
       if (text.value != null) text.value = redactCibaText(sanitizeUrlReferences(text.value));
     }
   } else if (event.type === 3 && event.data.source === 8) {
-    for (const addition of event.data.adds ?? [])
-      addition.rule = redactCibaText(sanitizeUrlReferences(addition.rule));
+    const { adds, replace, replaceSync } = event.data;
+    sanitizeRules(adds);
+    if (replace != null) event.data.replace = redactCibaText(sanitizeUrlReferences(replace));
+    if (replaceSync != null)
+      event.data.replaceSync = redactCibaText(sanitizeUrlReferences(replaceSync));
   } else if (event.type === 3 && event.data.source === 13 && event.data.set?.value != null) {
     event.data.set.value = redactCibaText(sanitizeUrlReferences(event.data.set.value));
+  } else if (event.type === 3 && event.data.source === 15) {
+    for (const style of event.data.styles ?? []) sanitizeRules(style.rules);
   }
   return event;
 }
@@ -223,7 +293,7 @@ export function sanitizeSpanAttributes(
   attributes: SpanAttributes,
   redactBody = false,
 ): SpanAttributes {
-  const removeBody = redactBody || isCredentialRequest(attributes);
+  const removeBody = redactBody || withholdNetworkBody(attributes);
   return Object.fromEntries(
     Object.entries(attributes)
       .filter(([key]) => {

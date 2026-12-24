@@ -1,7 +1,6 @@
 import { randomBytes } from 'crypto';
 import { encryptV2, logger } from '@librechat/data-schemas';
 import { OAuthMetadataSchema } from '@modelcontextprotocol/sdk/shared/auth.js';
-import { TokenExchangeMethodEnum, type MCPOptions } from 'librechat-data-provider';
 import {
   checkResourceAllowed,
   resourceUrlFromServerUrl,
@@ -15,17 +14,20 @@ import {
 } from '@modelcontextprotocol/sdk/client/auth.js';
 import type { FetchLike } from '@modelcontextprotocol/sdk/shared/transport';
 import type { TokenMethods } from '@librechat/data-schemas';
+import type { MCPOptions } from 'librechat-data-provider';
 import type {
   OAuthClientInformation,
   OAuthProtectedResourceMetadata,
   OAuthStoredClientMetadata,
   OAuthClientSource,
+  ExtendedOAuthTokens,
   MCPOAuthFlowMetadata,
   MCPOAuthTokens,
   OAuthMetadata,
 } from './types';
 import type { DpopBinding, DpopSession, DpopSessionStore } from './dpop';
 import type { FlowStateManager } from '~/flow/manager';
+import type { MCPServerProxy } from '../proxy';
 import type { FlowState } from '~/flow/types';
 import {
   assertDpopBindingMatchesConfig,
@@ -43,13 +45,14 @@ import {
   inferClientAuthMethod,
 } from './methods';
 import { isSSRFTarget, resolveHostnameSSRF, isOAuthUrlAllowed } from '~/auth';
+import { getRefreshTokenExpiresIn, normalizeExpiresIn } from '~/oauth/expiry';
 import { MCPTokenStorage, MCPTokenRefreshUnavailableError } from './tokens';
+import { getSafeOAuthError, getSafeOAuthErrorCode } from './errors';
 import { probeResourceMetadataHint } from './resourceHint';
 import { createHardenedOAuthFetch } from './hardenedFetch';
 import { getSafeErrorMetadata } from '~/utils/errors';
 import { sanitizeUrlForLogging } from '~/mcp/utils';
 import { getOAuthCallbackUrl } from '~/oauth/url';
-import { getSafeOAuthError } from './errors';
 import { getOAuthUrlPort } from './url';
 
 /** Type for the OAuth metadata from the SDK */
@@ -82,6 +85,32 @@ class MCPTokenRefreshRejectedError extends Error {
   }
 }
 
+/**
+ * The SDK parses a token response with a schema that drops every field it does not name, and the
+ * refresh token lifetime is one of them. This reads it off the response on its way to the SDK, so
+ * the lifetime a provider reports at authorization is stored like the one it reports at refresh.
+ */
+function captureLifetime(
+  fetchFn: FetchLike,
+  lifetime: Pick<ExtendedOAuthTokens, 'refresh_token_expires_in'>,
+): FetchLike {
+  return async (url, init) => {
+    const response = await fetchFn(url, init);
+    try {
+      if (response.ok) {
+        const body = (await response.clone().json()) as Record<string, unknown> | null;
+        const seconds = body ? getRefreshTokenExpiresIn(body) : undefined;
+        if (seconds !== undefined) {
+          lifetime.refresh_token_expires_in = seconds;
+        }
+      }
+    } catch {
+      /** The SDK reports an unreadable body itself; the lifetime simply stays undeclared. */
+    }
+    return response;
+  };
+}
+
 export class MCPOAuthHandler {
   private static readonly FLOW_TYPE = 'mcp_oauth';
 
@@ -94,9 +123,10 @@ export class MCPOAuthHandler {
     allowedDomains?: string[] | null,
     allowedAddresses?: string[] | null,
     signal?: AbortSignal,
+    proxy?: MCPServerProxy,
     dpopSession?: DpopSession,
   ): FetchLike {
-    const hardenedFetch = createHardenedOAuthFetch({ allowedDomains, allowedAddresses });
+    const hardenedFetch = createHardenedOAuthFetch({ allowedDomains, allowedAddresses, proxy });
     const tokenFetch = dpopSession
       ? createDpopFetch({ session: dpopSession, nonceSlot: 'token', fetchFn: hardenedFetch })
       : hardenedFetch;
@@ -195,6 +225,7 @@ export class MCPOAuthHandler {
     allowedDomains?: string[] | null,
     allowedAddresses?: string[] | null,
     signal?: AbortSignal,
+    proxy?: MCPServerProxy,
   ): Promise<OAuthDiscoveryResult> {
     logger.debug(
       `[MCPOAuth] discoverMetadata called with serverUrl: ${sanitizeUrlForLogging(serverUrl)}`,
@@ -206,6 +237,7 @@ export class MCPOAuthHandler {
       allowedDomains,
       allowedAddresses,
       signal,
+      proxy,
     );
 
     const resourceDiscovery = await this.discoverResourceMetadata(
@@ -408,6 +440,7 @@ export class MCPOAuthHandler {
     discoverCapabilities: boolean,
     allowedDomains?: string[] | null,
     allowedAddresses?: string[] | null,
+    proxy?: MCPServerProxy,
   ): Promise<PreconfiguredOAuthDiscoveryResult> {
     const controller = new AbortController();
     let partialResult: PreconfiguredOAuthDiscoveryResult = {};
@@ -427,6 +460,7 @@ export class MCPOAuthHandler {
         allowedDomains,
         allowedAddresses,
         controller.signal,
+        proxy,
       );
 
       void this.discoverResourceMetadata(serverUrl, fetchFn, allowedDomains, allowedAddresses)
@@ -678,6 +712,62 @@ export class MCPOAuthHandler {
     return config?.send_resource_parameter !== false;
   }
 
+  private static shouldSkipOfflineAccessConsentPrompt(config?: MCPOptions['oauth']): boolean {
+    return config?.skip_offline_access_consent_prompt === true;
+  }
+
+  private static readConfiguredPrompts(authorizationEndpoint?: string): string[] {
+    if (!authorizationEndpoint) {
+      return [];
+    }
+    try {
+      return new URL(authorizationEndpoint).searchParams.getAll('prompt');
+    } catch {
+      return [];
+    }
+  }
+
+  private static sameStringSequence(a: string[], b: string[]): boolean {
+    return a.length === b.length && a.every((value, index) => value === b[index]);
+  }
+
+  /**
+   * Prevents `@modelcontextprotocol/sdk`'s `startAuthorization` from duplicating `prompt`
+   * when `scope` includes `offline_access` and the authorization endpoint already declares one,
+   * and omits the SDK-injected `prompt=consent` when `skip_offline_access_consent_prompt` is set.
+   */
+  private static reconcilePromptParameter(
+    authorizationUrl: URL,
+    configuredPrompts: string[],
+    config: MCPOptions['oauth'] | undefined,
+    serverName: string,
+  ): void {
+    if (configuredPrompts.length > 0) {
+      const currentPrompts = authorizationUrl.searchParams.getAll('prompt');
+      if (this.sameStringSequence(currentPrompts, configuredPrompts)) {
+        return;
+      }
+      authorizationUrl.searchParams.delete('prompt');
+      for (const value of configuredPrompts) {
+        authorizationUrl.searchParams.append('prompt', value);
+      }
+      logger.debug(
+        `[MCPOAuth] Preserved configured prompt parameter on authorization URL for ${serverName}`,
+      );
+      return;
+    }
+
+    if (
+      this.shouldSkipOfflineAccessConsentPrompt(config) &&
+      authorizationUrl.searchParams.has('prompt')
+    ) {
+      authorizationUrl.searchParams.delete('prompt');
+      logger.debug(
+        `[MCPOAuth] Removed offline_access prompt parameter from authorization URL for ${serverName}; disabled by skip_offline_access_consent_prompt`,
+      );
+    }
+  }
+
   /**
    * Removes a `resource` parameter that came from the authorization endpoint itself.
    * {@link startAuthorization} copies the endpoint's query string verbatim, so a `resource`
@@ -748,6 +838,37 @@ export class MCPOAuthHandler {
     );
   }
 
+  /**
+   * Whether a pending flow's captured OAuth `prompt` configuration still matches the live config.
+   *
+   * Stored tokens survive changes to these settings, but replaying a pending flow whose
+   * authorization URL was built under the previous `skip_offline_access_consent_prompt` or
+   * `authorization_url` `prompt` query parameters would reissue the failing authorization request.
+   */
+  public static matchesPromptParameterDecision(
+    flowMetadata:
+      | Pick<MCPOAuthFlowMetadata, 'skipOfflineAccessConsentPrompt' | 'metadata'>
+      | undefined,
+    config?: MCPOptions['oauth'],
+  ): boolean {
+    const flowSkipped = flowMetadata?.skipOfflineAccessConsentPrompt === true;
+    if (flowSkipped !== this.shouldSkipOfflineAccessConsentPrompt(config)) {
+      return false;
+    }
+    if (config?.authorization_url && config?.token_url && config?.client_id) {
+      const currentPrompts = this.readConfiguredPrompts(config.authorization_url);
+      const storedEndpoint = flowMetadata?.metadata?.authorization_endpoint;
+      if (!storedEndpoint) {
+        return currentPrompts.length === 0;
+      }
+      const storedPrompts = this.readConfiguredPrompts(storedEndpoint);
+      if (!this.sameStringSequence(storedPrompts, currentPrompts)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   private static appendResourceParameter(
     body: URLSearchParams,
     resource?: string,
@@ -781,9 +902,10 @@ export class MCPOAuthHandler {
     oauthHeaders: Record<string, string>,
     resourceMetadata?: OAuthProtectedResourceMetadata,
     redirectUri?: string,
-    tokenExchangeMethod?: TokenExchangeMethodEnum,
+    config?: MCPOptions['oauth'],
     allowedDomains?: string[] | null,
     allowedAddresses?: string[] | null,
+    proxy?: MCPServerProxy,
   ): Promise<OAuthClientInformation> {
     logger.debug(
       `[MCPOAuth] Starting client registration for ${sanitizeUrlForLogging(serverUrl)}, server metadata:`,
@@ -824,10 +946,13 @@ export class MCPOAuthHandler {
 
     clientMetadata.response_types = metadata.response_types_supported || ['code'];
 
-    const selectedAuthMethod = selectRegistrationAuthMethod(
-      metadata.token_endpoint_auth_methods_supported,
-      tokenExchangeMethod,
-    );
+    const registrationMethod = config?.registration_token_endpoint_auth_method;
+    const selectedAuthMethod =
+      registrationMethod ??
+      selectRegistrationAuthMethod(
+        metadata.token_endpoint_auth_methods_supported,
+        config?.token_exchange_method,
+      );
     if (selectedAuthMethod) {
       clientMetadata.token_endpoint_auth_method = selectedAuthMethod;
     }
@@ -845,11 +970,19 @@ export class MCPOAuthHandler {
     const clientInfo = await registerClient(serverUrl, {
       metadata: metadata as unknown as SDKOAuthMetadata,
       clientMetadata,
-      fetchFn: this.createOAuthFetch(oauthHeaders, undefined, allowedDomains, allowedAddresses),
+      fetchFn: this.createOAuthFetch(
+        oauthHeaders,
+        undefined,
+        allowedDomains,
+        allowedAddresses,
+        undefined,
+        proxy,
+      ),
     });
 
-    const forcedAuthMethod = getForcedTokenEndpointAuthMethod(tokenExchangeMethod);
-    if (forcedAuthMethod) {
+    /** Keep the legacy exchange override when no separate registration method was requested. */
+    const forcedAuthMethod = getForcedTokenEndpointAuthMethod(config?.token_exchange_method);
+    if (registrationMethod === undefined && forcedAuthMethod) {
       clientInfo.token_endpoint_auth_method = forcedAuthMethod;
     } else if (!clientInfo.token_endpoint_auth_method) {
       clientInfo.token_endpoint_auth_method = clientMetadata.token_endpoint_auth_method;
@@ -882,6 +1015,7 @@ export class MCPOAuthHandler {
     allowedAddresses?: string[] | null,
     tenantId?: string,
     dpopSessions?: DpopSessionStore,
+    proxy?: MCPServerProxy,
   ): Promise<{ authorizationUrl: string; flowId: string; flowMetadata: MCPOAuthFlowMetadata }> {
     logger.debug(
       `[MCPOAuth] initiateOAuthFlow called for ${serverName} with URL: ${sanitizeUrlForLogging(serverUrl)}`,
@@ -923,6 +1057,7 @@ export class MCPOAuthHandler {
             shouldDiscoverCapabilities,
             allowedDomains,
             allowedAddresses,
+            proxy,
           );
           resourceMetadata = discovery.resourceMetadata;
 
@@ -1036,6 +1171,9 @@ export class MCPOAuthHandler {
           token_endpoint_auth_method: tokenEndpointAuthMethod,
         };
 
+        const configuredPrompts = this.readConfiguredPrompts(metadata.authorization_endpoint);
+        const skipOfflineAccessConsentPrompt = this.shouldSkipOfflineAccessConsentPrompt(config);
+
         logger.debug(`[MCPOAuth] Starting authorization with pre-configured settings`);
         const { authorizationUrl, codeVerifier } = await startAuthorization(serverUrl, {
           metadata: metadata as unknown as SDKOAuthMetadata,
@@ -1043,6 +1181,8 @@ export class MCPOAuthHandler {
           redirectUrl: redirectUri,
           scope: config.scope,
         });
+
+        this.reconcilePromptParameter(authorizationUrl, configuredPrompts, config, serverName);
 
         /** Add cryptographic state parameter to the authorization URL */
         authorizationUrl.searchParams.set('state', state);
@@ -1083,6 +1223,7 @@ export class MCPOAuthHandler {
           metadata,
           resourceMetadata,
           ...(!sendResourceParameter && { sendResourceParameter: false }),
+          ...(skipOfflineAccessConsentPrompt && { skipOfflineAccessConsentPrompt: true }),
           ...(allowedDomains !== undefined && { allowedDomains }),
           ...(allowedAddresses !== undefined && { allowedAddresses }),
           oauthHeaders,
@@ -1112,6 +1253,8 @@ export class MCPOAuthHandler {
         oauthHeaders,
         allowedDomains,
         allowedAddresses,
+        undefined,
+        proxy,
       );
 
       logger.debug(
@@ -1205,9 +1348,10 @@ export class MCPOAuthHandler {
           oauthHeaders,
           resourceMetadata,
           redirectUri,
-          config?.token_exchange_method,
+          config,
           allowedDomains,
           allowedAddresses,
+          proxy,
         );
         logger.debug(`[MCPOAuth] Client registered with ID: ${clientInfo.client_id}`);
       }
@@ -1222,8 +1366,10 @@ export class MCPOAuthHandler {
 
       let authorizationUrl: URL;
       let codeVerifier: string;
+      const skipOfflineAccessConsentPrompt = this.shouldSkipOfflineAccessConsentPrompt(config);
 
       try {
+        const configuredPrompts = this.readConfiguredPrompts(metadata.authorization_endpoint);
         logger.debug(`[MCPOAuth] Calling startAuthorization...`);
         const authResult = await startAuthorization(serverUrl, {
           metadata: metadata as unknown as SDKOAuthMetadata,
@@ -1234,6 +1380,8 @@ export class MCPOAuthHandler {
 
         authorizationUrl = authResult.authorizationUrl;
         codeVerifier = authResult.codeVerifier;
+
+        this.reconcilePromptParameter(authorizationUrl, configuredPrompts, config, serverName);
 
         logger.debug(`[MCPOAuth] startAuthorization completed successfully`);
 
@@ -1298,6 +1446,7 @@ export class MCPOAuthHandler {
         metadata,
         resourceMetadata,
         ...(!sendResourceParameter && { sendResourceParameter: false }),
+        ...(skipOfflineAccessConsentPrompt && { skipOfflineAccessConsentPrompt: true }),
         ...(allowedDomains !== undefined && { allowedDomains }),
         ...(allowedAddresses !== undefined && { allowedAddresses }),
         oauthHeaders,
@@ -1337,6 +1486,8 @@ export class MCPOAuthHandler {
    * The token exchange reuses the SSRF policy captured during
    * {@link initiateOAuthFlow} and enforces it again at connect time. This closes
    * DNS rebinding gaps between the preflight validation and the callback request.
+   *
+   * `proxy` comes from the caller's config rather than the flow state, since it can carry a password.
    */
   static async completeOAuthFlow(
     flowId: string,
@@ -1350,6 +1501,7 @@ export class MCPOAuthHandler {
     rollbackPersistedTokens?: (tokens: MCPOAuthTokens) => Promise<void>,
     expectedAttempt?: { createdAt: number; state: string },
     dpopSessions?: DpopSessionStore,
+    proxy?: MCPServerProxy,
   ): Promise<MCPOAuthTokens> {
     let observedFlowState: FlowState<MCPOAuthTokens> | null = null;
     try {
@@ -1434,6 +1586,7 @@ export class MCPOAuthHandler {
               ) as string,
             };
 
+      const lifetime: Pick<ExtendedOAuthTokens, 'refresh_token_expires_in'> = {};
       const tokens = await exchangeAuthorization(metadata.serverUrl, {
         redirectUri: metadata.clientInfo.redirect_uris?.[0] || this.getDefaultRedirectUri(),
         metadata: exchangeMetadata as unknown as SDKOAuthMetadata,
@@ -1441,13 +1594,17 @@ export class MCPOAuthHandler {
         codeVerifier: metadata.codeVerifier,
         authorizationCode,
         resource,
-        fetchFn: this.createOAuthFetch(
-          oauthHeaders,
-          metadata.clientInfo,
-          metadata.allowedDomains,
-          metadata.allowedAddresses,
-          undefined,
-          dpopSession,
+        fetchFn: captureLifetime(
+          this.createOAuthFetch(
+            oauthHeaders,
+            metadata.clientInfo,
+            metadata.allowedDomains,
+            metadata.allowedAddresses,
+            undefined,
+            proxy,
+            dpopSession,
+          ),
+          lifetime,
         ),
       }).catch((error: unknown) => {
         throw getSafeOAuthError(error, 'OAuth token exchange failed');
@@ -1465,15 +1622,17 @@ export class MCPOAuthHandler {
         scope: tokens.scope,
       });
 
+      const { expires_in: rawExpiresIn, ...tokenFields } = tokens;
+      const expiresIn = normalizeExpiresIn(rawExpiresIn);
+      const now = Date.now();
       let mcpTokens: MCPOAuthTokens = {
-        ...tokens,
+        ...tokenFields,
+        ...lifetime,
+        ...(expiresIn !== undefined ? { expires_in: expiresIn } : {}),
         credential_set_id: randomBytes(16).toString('hex'),
         ...(dpopSession && { dpop_jkt: dpopSession.thumbprint }),
-        obtained_at: Date.now(),
-        expires_at:
-          typeof tokens.expires_in === 'number' && Number.isFinite(tokens.expires_in)
-            ? Date.now() + tokens.expires_in * 1000
-            : undefined,
+        obtained_at: now,
+        expires_at: expiresIn !== undefined ? now + expiresIn * 1000 : undefined,
       };
 
       /**
@@ -1529,10 +1688,16 @@ export class MCPOAuthHandler {
 
       return mcpTokens;
     } catch (error) {
-      logger.error('[MCPOAuth] Failed to complete OAuth flow', {
-        error: getSafeErrorMetadata(error),
-        flowId,
-      });
+      const errorCode = getSafeOAuthErrorCode(error);
+      logger.error(
+        errorCode
+          ? `[MCPOAuth] Failed to complete OAuth flow (${errorCode})`
+          : '[MCPOAuth] Failed to complete OAuth flow',
+        {
+          error: { ...getSafeErrorMetadata(error), ...(errorCode && { code: errorCode }) },
+          flowId,
+        },
+      );
       if (observedFlowState) {
         const observedMetadata = observedFlowState.metadata as MCPOAuthFlowMetadata | undefined;
         await flowManager.failFlowIfCurrent(
@@ -1898,14 +2063,16 @@ export class MCPOAuthHandler {
       );
     }
 
+    const { expires_in: rawExpiresIn, ...rest } = tokens;
+    const expiresIn = normalizeExpiresIn(rawExpiresIn);
+    const now = Date.now();
+
     return {
-      ...tokens,
+      ...rest,
+      ...(expiresIn !== undefined ? { expires_in: expiresIn } : {}),
       ...(dpopSession && { dpop_jkt: dpopSession.thumbprint }),
-      obtained_at: Date.now(),
-      expires_at:
-        typeof tokens.expires_in === 'number' && Number.isFinite(tokens.expires_in)
-          ? Date.now() + tokens.expires_in * 1000
-          : undefined,
+      obtained_at: now,
+      expires_at: expiresIn !== undefined ? now + expiresIn * 1000 : undefined,
     } as MCPOAuthTokens;
   }
 
@@ -2019,6 +2186,7 @@ export class MCPOAuthHandler {
     allowedAddresses?: string[] | null,
     signal?: AbortSignal,
     dpopSession?: DpopSession,
+    proxy?: MCPServerProxy,
   ): Promise<MCPOAuthTokens> {
     logger.debug(`[MCPOAuth] Refreshing tokens for ${metadata.serverName}`);
 
@@ -2138,6 +2306,7 @@ export class MCPOAuthHandler {
             allowedDomains,
             allowedAddresses,
             signal,
+            proxy,
           );
           const oauthMetadata = await this.discoverWithOriginFallback(serverUrl, fetchFn);
 
@@ -2237,7 +2406,7 @@ export class MCPOAuthHandler {
           has_auth_header: !!headers['Authorization'],
         });
 
-        const oauthFetch = createHardenedOAuthFetch({ allowedDomains, allowedAddresses });
+        const oauthFetch = createHardenedOAuthFetch({ allowedDomains, allowedAddresses, proxy });
         const response = await this.postRefreshRequest(
           oauthFetch,
           tokenUrl,
@@ -2330,7 +2499,7 @@ export class MCPOAuthHandler {
           body.append('client_id', config.client_id);
         }
 
-        const oauthFetch = createHardenedOAuthFetch({ allowedDomains, allowedAddresses });
+        const oauthFetch = createHardenedOAuthFetch({ allowedDomains, allowedAddresses, proxy });
         const response = await this.postRefreshRequest(
           oauthFetch,
           tokenUrl,
@@ -2369,6 +2538,7 @@ export class MCPOAuthHandler {
         allowedDomains,
         allowedAddresses,
         signal,
+        proxy,
       );
       const oauthMetadata = await this.discoverWithOriginFallback(serverUrl, fetchFn);
 
@@ -2400,7 +2570,7 @@ export class MCPOAuthHandler {
         ...oauthHeaders,
       };
 
-      const oauthFetch = createHardenedOAuthFetch({ allowedDomains, allowedAddresses });
+      const oauthFetch = createHardenedOAuthFetch({ allowedDomains, allowedAddresses, proxy });
       const response = await this.withDpopFetch(oauthFetch, dpopSession)(
         this.withoutResourceParameter(
           tokenUrl,
@@ -2449,17 +2619,41 @@ export class MCPOAuthHandler {
       serverUrl: string;
       clientId: string;
       clientSecret: string;
+      clientSource: OAuthClientSource | undefined;
+      tokenEndpoint?: string;
+      configuredTokenEndpoint?: string;
+      configuredRevocationEndpoint?: string;
       revocationEndpoint?: string;
       revocationEndpointAuthMethodsSupported?: string[];
     },
     oauthHeaders: Record<string, string> = {},
     allowedDomains?: string[] | null,
     allowedAddresses?: string[] | null,
+    proxy?: MCPServerProxy,
   ): Promise<void> {
     const revokeUrl: URL =
       metadata.revocationEndpoint != null
         ? new URL(metadata.revocationEndpoint)
         : new URL('/revoke', metadata.serverUrl);
+    const { clientSource, tokenEndpoint, configuredTokenEndpoint, configuredRevocationEndpoint } =
+      metadata;
+    const isConfiguredPublicClient = clientSource === 'configured' && !metadata.clientSecret;
+    if (clientSource !== 'dynamic') {
+      // Confidential clients need an operator pin before revocation can send their shared secret.
+      const trusted =
+        clientSource === 'configured' &&
+        metadata.revocationEndpoint != null &&
+        (configuredRevocationEndpoint != null
+          ? this.oauthUrlsMatch(revokeUrl.href, configuredRevocationEndpoint)
+          : tokenEndpoint != null &&
+            (configuredTokenEndpoint != null
+              ? this.oauthUrlsMatch(tokenEndpoint, configuredTokenEndpoint)
+              : isConfiguredPublicClient) &&
+            new URL(tokenEndpoint).origin === revokeUrl.origin);
+      if (!trusted) {
+        throw new Error('MCP OAuth revocation endpoint is not trusted for the configured client');
+      }
+    }
     await this.validateOAuthUrl(
       revokeUrl.href,
       'revocation_endpoint',
@@ -2478,7 +2672,9 @@ export class MCPOAuthHandler {
     const body = new URLSearchParams({ token });
     body.set('token_type_hint', tokenType === 'refresh' ? 'refresh_token' : 'access_token');
 
-    if (authMethod === 'client_secret_basic') {
+    if (isConfiguredPublicClient) {
+      body.set('client_id', metadata.clientId);
+    } else if (authMethod === 'client_secret_basic') {
       const credentials = Buffer.from(`${metadata.clientId}:${metadata.clientSecret}`).toString(
         'base64',
       );
@@ -2492,7 +2688,7 @@ export class MCPOAuthHandler {
     logger.info(
       `[MCPOAuth] Revoking tokens for ${serverName} via ${sanitizeUrlForLogging(revokeUrl.toString())}`,
     );
-    const oauthFetch = createHardenedOAuthFetch({ allowedDomains, allowedAddresses });
+    const oauthFetch = createHardenedOAuthFetch({ allowedDomains, allowedAddresses, proxy });
     const response = await oauthFetch(revokeUrl, {
       method: 'POST',
       body: body.toString(),

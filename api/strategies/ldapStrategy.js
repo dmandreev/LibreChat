@@ -1,16 +1,18 @@
 const fs = require('fs');
 const LdapStrategy = require('passport-ldapauth');
-const { logger } = require('@librechat/data-schemas');
+const { logger, getTenantId } = require('@librechat/data-schemas');
 const { ErrorTypes } = require('librechat-data-provider');
 const {
   isEnabled,
   findLdapUser,
+  createLdapVerify,
   getBalanceConfig,
   provisionLdapUser,
   isEmailDomainAllowed,
   resolvePreAuthAppConfig,
   resolveAppConfigForUser,
 } = require('@librechat/api');
+const accountIsBanned = require('~/cache/accountBan');
 const {
   findUser,
   updateProviderUser: updateUser,
@@ -95,15 +97,8 @@ const ldapOptions = {
   passwordField: 'password',
 };
 
-const ldapLogin = new LdapStrategy(ldapOptions, async (userinfo, done) => {
-  if (!userinfo) {
-    return done(null, false, { message: 'Invalid credentials' });
-  }
-
+const login = async (userinfo, ldapId, done) => {
   try {
-    const ldapId =
-      (LDAP_ID && userinfo[LDAP_ID]) || userinfo.uid || userinfo.sAMAccountName || userinfo.mail;
-
     const fullNameAttributes = LDAP_FULL_NAME && LDAP_FULL_NAME.split(',');
     const fullName =
       fullNameAttributes && fullNameAttributes.length > 0
@@ -141,6 +136,10 @@ const ldapLogin = new LdapStrategy(ldapOptions, async (userinfo, done) => {
       return done(null, false, { message: ErrorTypes.AUTH_FAILED });
     }
 
+    if (found.user && (await accountIsBanned(found.user._id))) {
+      return done(null, false, { message: ErrorTypes.AUTH_BANNED });
+    }
+
     const appConfig = found.user
       ? await resolveAppConfigForUser(getAppConfig, found.user)
       : baseConfig;
@@ -160,6 +159,7 @@ const ldapLogin = new LdapStrategy(ldapOptions, async (userinfo, done) => {
       getBalanceConfig,
       getAppConfig,
       findUser,
+      tenant: getTenantId,
       countUsersForBootstrap,
       withUserBootstrapLock,
       createUserIfAbsent,
@@ -169,12 +169,15 @@ const ldapLogin = new LdapStrategy(ldapOptions, async (userinfo, done) => {
       return done(null, false, { message: provisioned.error });
     }
 
-    const user = await updateUser(provisioned.user._id, provisioned.user);
+    const { _id, provider, email, username: savedUsername, name } = provisioned.user;
+    const user = await updateUser(_id, { provider, ldapId, email, username: savedUsername, name });
     done(null, user);
   } catch (err) {
     logger.error('[ldapStrategy]', err);
     done(err);
   }
-});
+};
+
+const ldapLogin = new LdapStrategy(ldapOptions, createLdapVerify(login, LDAP_ID));
 
 module.exports = ldapLogin;

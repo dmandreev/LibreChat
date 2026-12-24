@@ -82,6 +82,7 @@ jest.mock('~/cache', () => ({
 }));
 
 jest.mock('~/models', () => ({
+  findPluginAuthsByKeys: jest.fn(),
   findToken: jest.fn(),
   createToken: jest.fn(),
   updateToken: jest.fn(),
@@ -1555,6 +1556,7 @@ describe('User parameter passing tests', () => {
       getRoleByName.mockResolvedValue({
         permissions: { [PermissionTypes.MCP_SERVERS]: { [Permissions.USE]: true } },
       });
+      const agentTools = { keys: [`sys__all__sys${D}vision-server`], serverNames: [] };
       mockGetMCPManager.mockReturnValue({ callTool });
       mockReinitMCPServer.mockResolvedValue({
         tools: [{ name: 'take-shot' }],
@@ -1574,12 +1576,20 @@ describe('User parameter passing tests', () => {
         serverName: 'vision-server',
         provider: 'My Gateway',
         imageInputMimeTypes,
+        agentId: 'agent_root',
+        agentTools,
         userMCPAuthMap: {},
       });
 
       expect(tools).toHaveLength(1);
       await tools[0]._call({});
-      expect(callTool).toHaveBeenCalledWith(expect.objectContaining({ imageInputMimeTypes }));
+      expect(callTool).toHaveBeenCalledWith(
+        expect.objectContaining({
+          imageInputMimeTypes,
+          agent: { id: 'agent_root', tools: agentTools },
+          findPluginAuthsByKeys: require('~/models').findPluginAuthsByKeys,
+        }),
+      );
     });
 
     it.each(['success', 'legacy', 'failure', 'cancelled', 'none', 'retirement_failure'])(

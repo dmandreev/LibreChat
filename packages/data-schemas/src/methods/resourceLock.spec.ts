@@ -188,7 +188,8 @@ describe('resource lease Mongo adapter', () => {
         build.mockResolvedValueOnce(undefined);
         jest.spyOn(models[0].collection, 'insertOne').mockRejectedValueOnce(failure);
       }
-      const methods = createResourceLockMethods(instances[0]);
+      // Keep the database clock off fake timers; this test only measures the readiness timer.
+      const methods = createResourceLockMethods(instances[0], readTime);
       await expect(
         methods.acquireResourceLock({ key: 'cleanup', ownerId: 'a', ttlMs: 30_000 }),
       ).rejects.toBe(failure);
@@ -268,6 +269,64 @@ describe('resource lease Mongo adapter', () => {
     }
     expect(await harness.read(lock.key)).toBeNull();
     expect(await methods.acquireResourceLock(lock)).toBe(true);
+  });
+
+  it.each(['init', 'createIndexes'] as const)(
+    'recovers on a later call while the first %s() never settles',
+    async (step) => {
+      const stalled = new Promise<never>(() => undefined);
+      const spy = jest.spyOn(models[0], step);
+      if (step === 'init') {
+        /** Mongoose returns the same memoized promise from every init() call. */
+        spy.mockReturnValue(stalled);
+      } else {
+        spy.mockReturnValueOnce(stalled);
+      }
+      const methods = createResourceLockMethods(instances[0], readTime);
+      const lock = { key: 'stalled', ownerId: 'a', ttlMs: 30_000 };
+      await expect(
+        methods.acquireResourceLock({ ...lock, indexBuildWaitMs: 25 }),
+      ).rejects.toMatchObject({ code: 'RESOURCE_LOCK_INDEXES_NOT_READY' });
+      /** Timers can fire a millisecond before the wall clock reaches the deadline. */
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      expect(await methods.acquireResourceLock(lock)).toBe(true);
+    },
+  );
+
+  it('completes the bootstrap once a build that outlasted one wait is replaced', async () => {
+    jest.spyOn(models[0], 'createIndexes').mockReturnValueOnce(new Promise<never>(() => undefined));
+    const methods = createResourceLockMethods(instances[0]);
+
+    const role = await methods.withUserBootstrapLock(
+      async (fence) => {
+        await fence();
+        return 'ADMIN';
+      },
+      { waitMs: 5_000, indexBuildWaitMs: 1_000 },
+    );
+
+    expect(role).toBe('ADMIN');
+    expect(await harness.read('user-bootstrap')).toBeNull();
+  });
+
+  it('serves callers waiting on a replacement once the slow first build finishes', async () => {
+    let finish!: () => void;
+    const slow = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    jest
+      .spyOn(models[0], 'createIndexes')
+      .mockReturnValueOnce(slow)
+      .mockReturnValueOnce(new Promise<never>(() => undefined));
+    const methods = createResourceLockMethods(instances[0], readTime);
+    const lock = { key: 'slow', ownerId: 'a', ttlMs: 30_000 };
+    await expect(
+      methods.acquireResourceLock({ ...lock, indexBuildWaitMs: 25 }),
+    ).rejects.toMatchObject({ code: 'RESOURCE_LOCK_INDEXES_NOT_READY' });
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    const waiting = methods.acquireResourceLock(lock);
+    finish();
+    expect(await waiting).toBe(true);
   });
 
   it.each([undefined, 4_000])(

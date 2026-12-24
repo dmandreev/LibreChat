@@ -9,7 +9,7 @@ import { createHash } from 'node:crypto';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import type { Express, NextFunction, Request, RequestHandler, Response } from 'express';
 import type { ImageAuthorizationDeps } from './authorization';
-import { createImageAuthorizationMiddleware } from './authorization';
+import { createImageAuthorizationMiddleware, mountImages } from './authorization';
 import staticCache from '~/api/server/utils/staticCache';
 
 const VIEWER_ID = '65cfb246f7ecadb8b1e8036b';
@@ -168,6 +168,51 @@ describe('createImageAuthorizationMiddleware', () => {
 
     expect(next).toHaveBeenCalledTimes(1);
     expect(deps.findSession).toHaveBeenCalledWith({ userId: VIEWER_ID, refreshToken: token });
+  });
+
+  it('allows the owner path when a reverse proxy strips the deployment base path', async () => {
+    (deps.getBasePath as jest.Mock).mockReturnValue('/chat');
+    const token = signUser(VIEWER_ID);
+    const middleware = createImageAuthorizationMiddleware({}, deps);
+
+    await middleware(
+      createRequest(`/images/${VIEWER_ID}/profile.png`, `refreshToken=${token}`),
+      response,
+      next,
+    );
+
+    expect(next).toHaveBeenCalledTimes(1);
+    expect(deps.getUserById).toHaveBeenCalledWith(
+      VIEWER_ID,
+      'role tenantId idOnTheSource avatar provider twoFactorEnabled twoFactorEnrolledAt credentialsChangedAt',
+    );
+  });
+
+  it('denies a different user when a reverse proxy strips the deployment base path', async () => {
+    (deps.getBasePath as jest.Mock).mockReturnValue('/chat');
+    const token = signUser(VIEWER_ID);
+    const middleware = createImageAuthorizationMiddleware({}, deps);
+
+    await middleware(
+      createRequest(`/images/${OWNER_ID}/private.png`, `refreshToken=${token}`),
+      response,
+      next,
+    );
+
+    expect(next).not.toHaveBeenCalled();
+    expect(response.status).toHaveBeenCalledWith(403);
+  });
+
+  it('keeps a trashed image unavailable behind a stripped base path with open links', async () => {
+    (deps.getBasePath as jest.Mock).mockReturnValue('/chat');
+    const path = `/images/${VIEWER_ID}/profile.png`;
+    deps.isTrashedImagePath = async (_id, paths) => paths.includes(path);
+    const middleware = createImageAuthorizationMiddleware({ secureImageLinks: false }, deps);
+
+    await middleware(createRequest(path), response, next);
+
+    expect(next).not.toHaveBeenCalled();
+    expect(response.sendStatus).toHaveBeenCalledWith(404);
   });
 
   describe('required enrollment and credential retirement', () => {
@@ -408,6 +453,22 @@ describe('createImageAuthorizationMiddleware', () => {
     expect(deps.getImageConfig).not.toHaveBeenCalled();
   });
 
+  it('applies the owner policy even when the query exceeds the image path limit', async () => {
+    deps.getImageConfig = jest.fn().mockResolvedValue({ secureImageLinks: true });
+    deps.isTrashedImagePath = jest.fn().mockResolvedValue(false);
+    const middleware = createImageAuthorizationMiddleware({ secureImageLinks: false }, deps);
+
+    await middleware(
+      createRequest(`/images/${OWNER_ID}/private.png?${'q'.repeat(2049)}`),
+      response,
+      next,
+    );
+
+    expect(next).not.toHaveBeenCalled();
+    expect(response.status).toHaveBeenCalledWith(401);
+    expect(deps.getImageConfig).toHaveBeenCalledTimes(1);
+  });
+
   it('normalizes repeated separators before applying a disabled fallback', async () => {
     deps.getImageConfig = jest.fn().mockResolvedValue({ secureImageLinks: true });
     const middleware = createImageAuthorizationMiddleware({ secureImageLinks: false }, deps);
@@ -435,7 +496,7 @@ describe('createImageAuthorizationMiddleware', () => {
           $in: [AGENT_PATH, `${AGENT_PATH}?manual=false`, `${AGENT_PATH}?manual=true`],
         },
       },
-      { _id: 1 },
+      { _id: 1, 'avatar.filepath': 1 },
     );
     expect(deps.getUserPrincipals).toHaveBeenCalledTimes(1);
     expect(deps.hasCapabilityForPrincipals).toHaveBeenCalledWith(
@@ -704,14 +765,16 @@ describe('createImageAuthorizationMiddleware', () => {
           role: 'USER',
           tenantId: id === VICTIM_ID ? 'tenant-b' : 'tenant-a',
         }));
-        jest
-          .mocked(deps.getAgent)
-          .mockImplementation(async (query) =>
-            query.id === 'agent_abc123' &&
-            query['avatar.filepath']?.$in?.includes(`${AGENT_PATH}?manual=true`)
-              ? { _id: new Types.ObjectId(AGENT_DB_ID) }
-              : null,
-          );
+        jest.mocked(deps.getAgent).mockImplementation(async (query) => {
+          const path = query['avatar.filepath'];
+          return query.id === 'agent_abc123' &&
+            path != null &&
+            typeof path === 'object' &&
+            '$in' in path &&
+            path.$in?.includes(`${AGENT_PATH}?manual=true`)
+            ? { _id: new Types.ObjectId(AGENT_DB_ID) }
+            : null;
+        });
         jest
           .mocked(deps.hasPermission)
           .mockImplementation(
@@ -726,6 +789,48 @@ describe('createImageAuthorizationMiddleware', () => {
         const router = express.Router();
         router.use(staticCache(imageRoot, { skipGzipScan }) as RequestHandler);
         app.use(`${basePath}/images`, createImageAuthorizationMiddleware({}, deps), router);
+      });
+
+      it('serves a protected image to its authenticated bearer owner without a cookie', async () => {
+        const path = `${basePath}/images/${VIEWER_ID}/profile.png`;
+        app = express();
+        app.use(`${basePath}/images`, (req, _res, next) => {
+          if (req.headers.cookie === 'session=fixture') {
+            Object.assign(req, { user: { id: VIEWER_ID, tenantId: 'tenant-a' } });
+          }
+          next();
+        });
+        const router = express.Router();
+        mountImages(
+          router,
+          (req, _res, next) => {
+            if (req.headers.authorization === 'Bearer verified-owner') {
+              Object.assign(req, {
+                user: { id: VIEWER_ID, tenantId: 'tenant-a' },
+                authStrategy: 'jwt',
+              });
+            }
+            next();
+          },
+          createImageAuthorizationMiddleware({ secureImageLinks: true }, deps),
+          staticCache(imageRoot, { skipGzipScan }) as RequestHandler,
+        );
+        app.use(basePath || '/', router);
+        const response = await request(app).get(path).set('Authorization', 'Bearer verified-owner');
+        expect(response.status).toBe(200);
+        expect(response.body).toEqual(ownerBytes);
+        expect(response.headers['cache-control']).toBe('private, no-store');
+        await request(app).get(path).expect(401);
+        await request(app).get(path).set('Authorization', 'Bearer invalid').expect(401);
+        await request(app)
+          .get(path)
+          .set('Cookie', 'session=fixture')
+          .set('Authorization', 'Bearer invalid')
+          .expect(401);
+        await request(app)
+          .get(`${basePath}/images/${VICTIM_ID}/secret.png`)
+          .set('Authorization', 'Bearer verified-owner')
+          .expect(403);
       });
 
       it('denies direct victim requests with and without an active session', async () => {

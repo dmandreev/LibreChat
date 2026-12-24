@@ -1,4 +1,7 @@
+import { logger } from '@librechat/data-schemas';
 import {
+  configSchema,
+  FileSources,
   Verbosity,
   EModelEndpoint,
   ReasoningMode,
@@ -15,8 +18,53 @@ import {
   takesReasoningEffort,
   clearSamplingControls,
 } from './llm';
+import { getOpenAIEndpointParameters } from './parameters';
 
 describe('getOpenAILLMConfig', () => {
+  describe('OpenAI prompt cache lifetime', () => {
+    const endpoint = EModelEndpoint.openAI;
+    const base = { apiKey: 'test', streaming: true, endpoint, modelOptions: { model: 'gpt-5.6' } };
+    const options = { ttl: '12h', mode: 'implicit' };
+    const addParams = { prompt_cache_options: options };
+
+    it('keeps the provider default unless the administrator sets a lifetime', () => {
+      expect(getOpenAILLMConfig(base).llmConfig.modelKwargs?.prompt_cache_options).toBeUndefined();
+      const config = configSchema.parse({ version: '1.3.0', endpoints: { openAI: { addParams } } });
+      const { llmConfig } = getOpenAILLMConfig({
+        ...base,
+        ...getOpenAIEndpointParameters(
+          {
+            config: {},
+            fileStrategy: FileSources.local,
+            imageOutputType: 'png',
+            endpoints: { openAI: { addParams: config.endpoints?.openAI?.addParams } },
+          },
+          endpoint,
+        ),
+      });
+      expect(llmConfig.modelKwargs?.prompt_cache_options).toEqual(options);
+    });
+
+    it.each([
+      { modelOptions: { model: 'gpt-5.5', useResponsesApi: true } },
+      { modelOptions: { model: 'gpt-5.6', useResponsesApi: false } },
+      { endpoint: EModelEndpoint.azureOpenAI },
+      { endpoint: 'custom', baseURL: 'https://api.openai.com/v1' },
+      { useOpenRouter: true },
+      { baseURL: 'https://proxy.example/v1' },
+      { addParams: { prompt_cache_options: { ttl: '1h' } } },
+      { addParams: { modelKwargs: { ...addParams, model: 'gpt-4o' } } },
+    ])('omits unsupported options for %j', (overrides) => {
+      const { llmConfig } = getOpenAILLMConfig({
+        ...base,
+        modelOptions: { ...base.modelOptions, useResponsesApi: true },
+        addParams,
+        ...overrides,
+      });
+      expect(llmConfig.modelKwargs?.prompt_cache_options).toBeUndefined();
+    });
+  });
+
   describe('Basic Configuration', () => {
     it('should create a basic configuration with required fields', () => {
       const result = getOpenAILLMConfig({
@@ -446,6 +494,81 @@ describe('getOpenAILLMConfig', () => {
         expect(result.tools).toEqual([]);
       },
     );
+
+    it('should log an info message when web_search switches a custom endpoint to the Responses API', () => {
+      const infoSpy = jest.spyOn(logger, 'info').mockImplementation();
+      try {
+        const result = getOpenAILLMConfig({
+          apiKey: 'test-api-key',
+          streaming: true,
+          endpoint: 'OVHcloud',
+          baseURL: 'https://custom.example.com/v1',
+          modelOptions: { model: 'qwen3.5-397b', web_search: true },
+        });
+
+        expect(result.llmConfig.useResponsesApi).toBe(true);
+        expect(result.tools).toContainEqual({ type: 'web_search' });
+        expect(infoSpy).toHaveBeenCalledWith(
+          expect.stringContaining('Enabling web_search switched endpoint "OVHcloud"'),
+        );
+      } finally {
+        infoSpy.mockRestore();
+      }
+    });
+
+    it('should suppress the Responses API switch log for first-party, already-enabled, opted-out, OpenRouter, or silent configs', () => {
+      const infoSpy = jest.spyOn(logger, 'info').mockImplementation();
+      try {
+        getOpenAILLMConfig({
+          apiKey: 'test-api-key',
+          streaming: true,
+          endpoint: EModelEndpoint.openAI,
+          modelOptions: { model: 'gpt-4.1', web_search: true },
+        });
+        getOpenAILLMConfig({
+          apiKey: 'test-api-key',
+          streaming: true,
+          endpoint: EModelEndpoint.custom,
+          baseURL: 'https://custom.example.com/v1',
+          modelOptions: { model: 'custom-model', web_search: true, useResponsesApi: true },
+        });
+        getOpenAILLMConfig({
+          apiKey: 'test-api-key',
+          streaming: true,
+          endpoint: EModelEndpoint.custom,
+          baseURL: 'https://custom.example.com/v1',
+          modelOptions: { model: 'custom-model', web_search: true, useResponsesApi: false },
+        });
+        getOpenAILLMConfig({
+          apiKey: 'test-api-key',
+          streaming: true,
+          endpoint: EModelEndpoint.custom,
+          baseURL: 'https://custom.example.com/v1',
+          dropParams: ['useResponsesApi'],
+          modelOptions: { model: 'custom-model', web_search: true },
+        });
+        getOpenAILLMConfig({
+          apiKey: 'test-api-key',
+          streaming: true,
+          endpoint: 'OpenRouter',
+          baseURL: 'https://openrouter.ai/api/v1',
+          useOpenRouter: true,
+          modelOptions: { model: 'openai/gpt-4.1', web_search: true },
+        });
+        getOpenAILLMConfig({
+          apiKey: 'test-api-key',
+          streaming: true,
+          endpoint: EModelEndpoint.custom,
+          baseURL: 'https://custom.example.com/v1',
+          silent: true,
+          modelOptions: { model: 'custom-model', web_search: true },
+        });
+
+        expect(infoSpy).not.toHaveBeenCalled();
+      } finally {
+        infoSpy.mockRestore();
+      }
+    });
   });
 
   describe('GPT-5 max_tokens Handling', () => {
@@ -2508,5 +2631,140 @@ describe('clearSamplingControls', () => {
     expect(effective.modelKwargs).toEqual({ max_completion_tokens: 100 });
     expect(effective).toMatchObject({ reasoning: { effort: 'high' } });
     expect(inherited.modelKwargs).toEqual({ top_logprobs: 2, max_completion_tokens: 100 });
+  });
+});
+
+describe('getOpenAILLMConfig prompt cache levers', () => {
+  const build = (overrides: Partial<Parameters<typeof getOpenAILLMConfig>[0]> = {}) =>
+    getOpenAILLMConfig({
+      apiKey: 'test-api-key',
+      streaming: true,
+      endpoint: EModelEndpoint.openAI,
+      modelOptions: { model: 'gpt-5.6' },
+      ...overrides,
+    }).llmConfig as Record<string, unknown>;
+
+  it('sends the configured retention to first-party OpenAI but not to a gateway', () => {
+    expect(build({ promptCacheRetention: '24h' }).promptCacheRetention).toBe('24h');
+    expect(
+      build({ promptCacheRetention: '24h', baseURL: 'https://gateway.example.com/v1' })
+        .promptCacheRetention,
+    ).toBeUndefined();
+  });
+
+  it('keeps a hand-set prompt_cache_key from being overwritten by the serializer', () => {
+    const config = build({ addParams: { prompt_cache_key: 'pinned' } });
+    expect(config.promptCacheKey).toBe('pinned');
+    expect(config.modelKwargs).not.toHaveProperty('prompt_cache_key');
+  });
+
+  it('lets an administrator drop retention in either spelling, and an author not set it', () => {
+    expect(
+      build({ promptCacheRetention: '24h', dropParams: ['prompt_cache_retention'] })
+        .promptCacheRetention,
+    ).toBeUndefined();
+    expect(
+      build({
+        modelOptions: { model: 'gpt-5.6', promptCacheRetention: '24h' } as never,
+      }).promptCacheRetention,
+    ).toBeUndefined();
+  });
+
+  it('does not promote a raw cache control past a whole-modelKwargs drop', () => {
+    const config = build({
+      addParams: { prompt_cache_retention: '24h', prompt_cache_key: 'pinned' },
+      dropParams: ['modelKwargs'],
+    });
+    expect(config.promptCacheRetention).toBeUndefined();
+    expect(config.promptCacheKey).toBeUndefined();
+  });
+});
+
+describe('getOpenAILLMConfig prompt cache key policy', () => {
+  const build = (overrides: Partial<Parameters<typeof getOpenAILLMConfig>[0]> = {}) =>
+    getOpenAILLMConfig({
+      apiKey: 'test-api-key',
+      streaming: true,
+      endpoint: EModelEndpoint.openAI,
+      promptCacheKeyEnabled: true,
+      modelOptions: { model: 'gpt-5.6' },
+      ...overrides,
+    }).llmConfig as Record<string, unknown>;
+
+  it('allows a synthesized key on first-party OpenAI only', () => {
+    expect(build().promptCacheKeyEnabled).toBe(true);
+    expect(build({ baseURL: 'https://gateway.example.com/v1' }).promptCacheKeyEnabled).toBe(
+      undefined,
+    );
+  });
+
+  it.each([
+    ['the endpoint does not enable the key', { promptCacheKeyEnabled: undefined }],
+    ['an administrator pinned a key', { addParams: { prompt_cache_key: 'pinned' } }],
+    ['an administrator dropped the key', { dropParams: ['prompt_cache_key'] }],
+  ])('leaves the key alone when %s', (_label, overrides) => {
+    expect(build(overrides).promptCacheKeyEnabled).toBeUndefined();
+  });
+
+  it('does not let an agent author widen the scope to every user', () => {
+    const config = build({
+      promptCacheScope: 'user',
+      modelOptions: { model: 'gpt-5.6', promptCacheScope: 'shared' } as never,
+    });
+    expect(config.promptCacheScope).toBe('user');
+  });
+});
+
+describe('getOpenAILLMConfig prompt cache key on xAI', () => {
+  const build = (overrides: Partial<Parameters<typeof getOpenAILLMConfig>[0]> = {}) =>
+    getOpenAILLMConfig({
+      apiKey: 'test-api-key',
+      streaming: true,
+      endpoint: 'xai',
+      baseURL: 'https://api.x.ai/v1',
+      promptCacheKeyEnabled: true,
+      promptCacheScope: 'user',
+      modelOptions: { model: 'grok-4.20-0309-non-reasoning' },
+      ...overrides,
+    }).llmConfig as Record<string, unknown>;
+
+  it('marks the key for synthesis on api.x.ai when the endpoint opts in', () => {
+    const config = build();
+    expect(config.promptCacheKeyEnabled).toBe(true);
+    expect(config.promptCacheScope).toBe('user');
+  });
+
+  it('leaves the default configuration untouched', () => {
+    expect(build({ promptCacheKeyEnabled: undefined }).promptCacheKeyEnabled).toBeUndefined();
+  });
+
+  it.each([
+    ['a gateway in front of xAI', { baseURL: 'https://gateway.example.com/v1' }],
+    ['OpenRouter', { baseURL: 'https://openrouter.ai/api/v1', useOpenRouter: true }],
+    ['a lookalike host', { baseURL: 'https://api.x.ai.evil.example/v1' }],
+  ])('never marks the key for %s', (_label, overrides) => {
+    const config = build(overrides as Partial<Parameters<typeof getOpenAILLMConfig>[0]>);
+    expect(config.promptCacheKeyEnabled).toBeUndefined();
+    expect(config.promptCacheKey).toBeUndefined();
+  });
+
+  it('moves an administrator-pinned key onto the constructor field on api.x.ai only', () => {
+    const addParams = { prompt_cache_key: 'pinned' };
+    expect(build({ addParams }).promptCacheKey).toBe('pinned');
+    expect(build({ addParams, baseURL: 'https://gateway.example.com/v1' }).promptCacheKey).toBe(
+      undefined,
+    );
+  });
+
+  it.each(['prompt_cache_key', 'promptCacheKey'])('honors a %s drop over a pinned key', (drop) => {
+    const config = build({
+      addParams: { prompt_cache_key: 'pinned' },
+      dropParams: [drop],
+      promptCacheRetention: '24h',
+    });
+    expect(config.promptCacheKey).toBeUndefined();
+    expect(config.promptCacheKeyEnabled).toBeUndefined();
+    expect(config).not.toHaveProperty('modelKwargs.prompt_cache_key');
+    expect(config.promptCacheRetention).toBeUndefined();
   });
 });

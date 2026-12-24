@@ -10,13 +10,15 @@ import type { GenerationJobManager } from '~/stream/GenerationJobManager';
 import type { SerializableJobData } from '~/stream/interfaces/IJobStore';
 import type { ConversationWriteContext } from '~/conversations/save';
 import type { AbortResult } from '~/stream/interfaces/IJobStore';
+import type { AssistantConfig } from '~/protection/assistant';
 import type { restoreEventProject } from './events/project';
 import type { SchedulesService } from '~/schedules/service';
 import type { GenerationJob } from '~/types/stream';
-import { attachAskUserQuestionAnswers, attachAskUserQuestionArgs } from './hitl/resume';
+import { attachResolvedDecisions, attachAskUserQuestionArgs } from './hitl/resume';
 import { fixedGeneration, persistFixedOccurrence } from '~/schedules/occurrence';
 import { isListedChatJob, partialAssistantFields } from '~/stream/metadata';
 import { saveAbortedUserMessage } from '~/protection/private/submission';
+import { authorizeAssistantPersistence } from '~/protection/assistant';
 import { generationWriteEpoch } from '~/stream/internal/providerLease';
 import { hasPersistableAbortContent } from '~/stream/abortContent';
 import { announceStoppedReply } from '~/conversations/announce';
@@ -47,6 +49,7 @@ export interface StopGenerationInput {
     checkpointer?: Parameters<typeof captureAgentCheckpointGeneration>[1];
   };
   interfaceConfig?: Parameters<MessageMethods['saveMessage']>[0]['interfaceConfig'];
+  appConfig?: AssistantConfig;
   /** The caller's temporary-chat flag, used only when the job does not carry one. */
   isTemporary?: boolean;
 }
@@ -293,8 +296,7 @@ export async function stopGeneration(
             tool_call_id?: string;
           }
         | undefined;
-      const resolvedAskUserQuestions = abortJobData.resolvedAskUserQuestions ?? [];
-      const answeredContent = attachAskUserQuestionAnswers(content, resolvedAskUserQuestions);
+      const answeredContent = attachResolvedDecisions(content, abortJobData);
       return abortedAskPayload?.type === 'ask_user_question'
         ? attachAskUserQuestionArgs(
             answeredContent,
@@ -596,6 +598,7 @@ async function persistStoppedTurn(
   }
   if (canWrite && jobData?.userMessage && jobData.responseMessageId) {
     const requestMessage = {
+      model: jobData.model,
       ...jobData.userMessage,
       conversationId: jobData.conversationId,
       sender: 'User',
@@ -603,7 +606,7 @@ async function persistStoppedTurn(
       isCreatedByUser: true,
       user: user.id,
     } as Parameters<MessageMethods['saveMessage']>[1];
-    const responseMessage: Record<string, unknown> = {
+    const responseMessage: Parameters<MessageMethods['saveMessage']>[1] = {
       messageId: jobData.responseMessageId,
       parentMessageId: jobData.userMessage.messageId,
       conversationId: jobData.conversationId,
@@ -662,11 +665,17 @@ async function persistStoppedTurn(
     }
 
     try {
-      const persistedResponse = await deps.messages.saveMessage(
-        messageContext,
-        responseMessage as Parameters<MessageMethods['saveMessage']>[1],
-        { context: `${CONTEXT} - abort endpoint`, requireParent: plan.requireParent },
+      authorizeAssistantPersistence(
+        input.appConfig,
+        user,
+        messageContext.userId,
+        responseMessage,
+        jobData.assistantProtected === true || jobData.assistantBatch === true,
       );
+      const persistedResponse = await deps.messages.saveMessage(messageContext, responseMessage, {
+        context: `${CONTEXT} - abort endpoint`,
+        requireParent: plan.requireParent,
+      });
       if (!persistedResponse) {
         throw new Error('Abort response was not persisted');
       }

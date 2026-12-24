@@ -6,7 +6,7 @@ import {
 } from 'librechat-data-provider';
 import type { ScheduleRunStatus, ScheduleDisabledReason } from 'librechat-data-provider';
 import type { ScheduleMCPOutcome, ScheduledMCPIdentity } from 'librechat-data-provider';
-import type { Model, Types, AnyBulkWriteOperation, FilterQuery } from 'mongoose';
+import type { Model, Types, AnyBulkWriteOperation, QueryFilter } from 'mongoose';
 import type {
   FixedScheduleGeneration,
   FixedScheduleJob,
@@ -449,7 +449,7 @@ export function createScheduleMethods(mongoose: typeof import('mongoose')): Sche
       fixedScheduleTarget: ref.conversationId,
       conversationId: ref.conversationId,
       configRevision: ref.configRevision ?? null,
-      status: 'started',
+      status: 'started' as const,
     };
     const claimed = await ScheduleRun().updateOne(
       { ...match, fixedScheduleAdmission: 'pending', abortRequestedAt: null },
@@ -489,9 +489,9 @@ export function createScheduleMethods(mongoose: typeof import('mongoose')): Sche
 
   const declinedHold = (ref: FixedDelivery) => ({
     ...fixedDelivery(ref),
-    status: 'interrupted',
+    status: 'interrupted' as const,
     jobCreatedAt: null,
-    fixedScheduleAdmission: 'never_started',
+    fixedScheduleAdmission: 'never_started' as const,
     fixedScheduleTarget: ref.conversationId,
     fixedScheduleCancelledTarget: ref.conversationId,
   });
@@ -580,7 +580,7 @@ export function createScheduleMethods(mongoose: typeof import('mongoose')): Sche
       return false;
     const scope = fixedDelivery(ref);
     const target = { ...scope, fixedScheduleTarget: ref.conversationId };
-    const started = { ...target, status: 'started', jobCreatedAt: null };
+    const started = { ...target, status: 'started' as const, jobCreatedAt: null };
     const pending = await ScheduleRun().updateOne(
       { ...started, fixedScheduleAdmission: 'pending' },
       withoutFixedHold(ref),
@@ -589,7 +589,7 @@ export function createScheduleMethods(mongoose: typeof import('mongoose')): Sche
     if (!pending.acknowledged) return false;
     if (pending.modifiedCount === 1) return true;
 
-    const cancelled = {
+    const cancelled: QueryFilter<IScheduleRun> = {
       ...scope,
       status: 'started',
       fixedScheduleAdmission: 'never_started',
@@ -682,13 +682,13 @@ export function createScheduleMethods(mongoose: typeof import('mongoose')): Sche
   const registeredJob = (ref: FixedDelivery) => ({
     ...fixedDelivery(ref),
     fixedScheduleTarget: ref.conversationId,
-    fixedScheduleAdmission: 'admitted',
+    fixedScheduleAdmission: 'admitted' as const,
   });
   const fixedStream = (ref: ScheduleHoldRef) => `fixed-schedule:${fixedOccurrenceToken(ref)}`;
 
   type AnchorScope = Parameters<ScheduleMethods['getFixedScheduleAnchor']>[0];
 
-  function fixedAnchor(scope: AnchorScope): FilterQuery<IMessage> {
+  function fixedAnchor(scope: AnchorScope): QueryFilter<IMessage> {
     return {
       user: scope.userId,
       tenantId: scope.tenantId ?? null,
@@ -713,7 +713,7 @@ export function createScheduleMethods(mongoose: typeof import('mongoose')): Sche
     const Message = mongoose.models.Message as Model<IMessage>;
     const anchor = await Message.findOne({
       ...fixedAnchor(scope),
-      messageId: { $type: 'string', $nin: ['', Constants.NO_PARENT] },
+      messageId: { $type: 'string', $nin: ['', String(Constants.NO_PARENT)] },
     })
       .sort({ createdAt: -1, _id: -1 })
       .select('messageId -_id')
@@ -1051,8 +1051,8 @@ export function createScheduleMethods(mongoose: typeof import('mongoose')): Sche
   const fixedStop = (ref: FixedScheduleStop) => ({
     $and: [fixedRun(ref)],
     jobCreatedAt: new Date(ref.createdAt),
-    fixedScheduleAdmission: 'admitted',
-    abortSource: 'stop',
+    fixedScheduleAdmission: 'admitted' as const,
+    abortSource: 'stop' as const,
     fixedStopAttempt: ref.attempt,
   });
 
@@ -1095,8 +1095,8 @@ export function createScheduleMethods(mongoose: typeof import('mongoose')): Sche
       $and: [fixedRun(ref)],
       ...privateJob(ref),
       jobCreatedAt: new Date(ref.createdAt),
-      fixedScheduleAdmission: 'admitted',
-      abortSource: 'stop',
+      fixedScheduleAdmission: 'admitted' as const,
+      abortSource: 'stop' as const,
       abortPersistedAt: null,
       fixedStopExecution: ref.providerExecutionId,
     };
@@ -1235,7 +1235,7 @@ export function createScheduleMethods(mongoose: typeof import('mongoose')): Sche
       ...(privateDrain ? privateJob(privateDrain) : { fixedJob: null }),
       ...scope,
       jobCreatedAt: new Date(ref.createdAt),
-      fixedScheduleAdmission: 'admitted',
+      fixedScheduleAdmission: 'admitted' as const,
       ...(liveProof
         ? { $or: [{ fixedDrainExecution: null }, { fixedDrainExecution: ref.providerExecutionId }] }
         : { fixedDrainExecution: ref.providerExecutionId }),
@@ -1445,7 +1445,7 @@ export function createScheduleMethods(mongoose: typeof import('mongoose')): Sche
     )
       throw new Error('Consent continuity is limited to activation state');
     await hold(userId, update.file_ids);
-    const filter = {
+    const filter: QueryFilter<ISchedule> = {
       id,
       user: userId,
       deleting: { $ne: true },
@@ -1498,7 +1498,7 @@ export function createScheduleMethods(mongoose: typeof import('mongoose')): Sche
       .findOneAndUpdate(
         { ...filter, 'lastRun.status': 'requires_action' },
         { ...mutation, $unset: { lastRun: 1, ...(unset ?? {}) } },
-        { new: true },
+        { returnDocument: 'after' },
       )
       .lean<ISchedule>();
     if (cleared != null) {
@@ -1508,7 +1508,11 @@ export function createScheduleMethods(mongoose: typeof import('mongoose')): Sche
     // row is gone / a concurrent edit moved the revision — a null here is the true
     // gone/conflict signal the caller distinguishes.
     return Schedule()
-      .findOneAndUpdate(filter, { ...mutation, ...(unset ? { $unset: unset } : {}) }, { new: true })
+      .findOneAndUpdate(
+        filter,
+        { ...mutation, ...(unset ? { $unset: unset } : {}) },
+        { returnDocument: 'after' },
+      )
       .lean<ISchedule>();
   }
 
@@ -1543,7 +1547,7 @@ export function createScheduleMethods(mongoose: typeof import('mongoose')): Sche
           ...(expectedConfigRevision != null ? { configRevision: expectedConfigRevision } : {}),
         },
         { $set: { enabled: false, deleting: true, claimToken: randomUUID() } },
-        { new: true },
+        { returnDocument: 'after' },
       )
       .select('_id')
       .lean();
@@ -1624,7 +1628,7 @@ export function createScheduleMethods(mongoose: typeof import('mongoose')): Sche
             claimToken,
           },
         },
-        { new: true, sort: { nextRunAt: 1 } },
+        { returnDocument: 'after', sort: { nextRunAt: 1 } },
       )
       .lean<ISchedule>();
   }
@@ -1666,7 +1670,7 @@ export function createScheduleMethods(mongoose: typeof import('mongoose')): Sche
           ],
         },
         { $set: { leaseUntil: new Date(now.getTime() + leaseMs), leaseBy, claimToken } },
-        { new: true },
+        { returnDocument: 'after' },
       )
       .lean<ISchedule>();
   }
@@ -1711,7 +1715,7 @@ export function createScheduleMethods(mongoose: typeof import('mongoose')): Sche
             claimToken,
           },
         },
-        { new: true },
+        { returnDocument: 'after' },
       )
       .lean<ISchedule>();
   }
@@ -1987,10 +1991,11 @@ export function createScheduleMethods(mongoose: typeof import('mongoose')): Sche
   /** Capacity-slot occupancy for the allocator: which slots are held by generation
    *  runs, plus how many legacy rows hold no slot (they shrink the effective cap so
    *  the bound stays conservative during rollout rather than transiently overshooting).
-   *  Admission-only rows never dispatched and are excluded even if settlement crashed. */
+   *  Admission-only rows never dispatched and are excluded even if settlement crashed. A row
+   *  with a `kind` is an event subscription's run, which takes no schedule place. */
   async function getCapacityOccupancy(): Promise<{ takenSlots: number[]; unslotted: number }> {
     const rows = await ScheduleRun()
-      .find({ status: 'started', admissionOnly: { $ne: true } })
+      .find({ status: 'started', admissionOnly: { $ne: true }, kind: null })
       .select('capacitySlot')
       .lean<Array<{ capacitySlot?: number }>>();
     const takenSlots: number[] = [];
@@ -2112,7 +2117,7 @@ export function createScheduleMethods(mongoose: typeof import('mongoose')): Sche
 
   /** Count of in-flight scheduled runs (across all schedules) for the fire cap. */
   async function countActiveRuns(): Promise<number> {
-    return ScheduleRun().countDocuments({ status: 'started' });
+    return ScheduleRun().countDocuments({ status: 'started', kind: null });
   }
 
   /**
@@ -2324,7 +2329,7 @@ export function createScheduleMethods(mongoose: typeof import('mongoose')): Sche
           $set: { countersAsOf: params.scheduledFor },
           $push: { countedFor: { $each: [params.scheduledFor], $slice: -COUNTED_FOR_WINDOW } },
         },
-        { new: true },
+        { returnDocument: 'after' },
       )
       .lean<ISchedule>();
     // Auto-disable is a POLICY re-evaluated on EVERY call (idempotent), NOT gated on
@@ -2760,7 +2765,7 @@ export function createScheduleMethods(mongoose: typeof import('mongoose')): Sche
           $set: { enabled: false, deleting: true, claimToken: randomUUID() },
           $unset: { nextRunAt: 1 },
         },
-        { new: true },
+        { returnDocument: 'after' },
       )
       .lean<ISchedule>();
   }

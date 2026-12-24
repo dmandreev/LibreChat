@@ -7,6 +7,7 @@ import {
 import type { WorkspaceToolRequest } from './workspace';
 import type { CodeBridgeFetch } from './bridge';
 import {
+  workspaceErrorKind,
   executeWorkspaceTool,
   WorkspaceToolHttpError,
   resolveAttachedWorkspaceReadFileLines,
@@ -1820,6 +1821,38 @@ describe('executeWorkspaceTool', () => {
     ).rejects.toMatchObject({ reason: 'invalid' });
   });
 
+  test.each([
+    [
+      'a folder before the file that shares its name',
+      ['src/actions/save.ts', 'src/actions.ts'],
+      true,
+    ],
+    ['a folder before a longer sibling name', ['src/app/main.ts', 'src/app-shell/main.ts'], true],
+    ['paths out of order', ['src/actions.ts', 'src/actions/save.ts'], false],
+    ['a repeated path', ['src/actions.ts', 'src/actions.ts'], false],
+  ])('checks the depth-first order of a listing: %s', async (_name, paths, accepted) => {
+    const listing = executeWorkspaceTool({
+      baseURL: 'https://code.example.com/v1',
+      authHeaders: { Authorization: 'Bearer jwt' },
+      request: { protocolVersion: 1, operation: 'list_files', workspaceId: 'primary', path: 'src' },
+      fetchImpl: jest.fn(async () =>
+        Response.json({
+          protocolVersion: 1,
+          operation: 'list_files',
+          workspaceId: 'primary',
+          paths,
+          truncated: false,
+        }),
+      ),
+    });
+
+    if (accepted) {
+      await expect(listing).resolves.toMatchObject({ paths });
+      return;
+    }
+    await expect(listing).rejects.toMatchObject({ reason: 'invalid' });
+  });
+
   test('rejects newline-delimited paths returned by an attached worker', async () => {
     const fetchImpl = jest.fn().mockResolvedValue(
       Response.json({
@@ -2820,5 +2853,47 @@ describe('workspace admission policy and independent budgets', () => {
         queueWaitMs: expect.any(Number),
       }),
     );
+  });
+});
+
+describe('workspaceErrorKind', () => {
+  const rejected = (status: number, body: string) =>
+    new WorkspaceToolHttpError('rejected', status, body);
+
+  it.each([
+    ['a queue timeout', rejected(503, '{"code":"WORKSPACE_QUEUE_TIMEOUT"}')],
+    ['a Code API rate limit', rejected(429, '{"error":"rate_limited"}')],
+    ['a quarantine', rejected(409, '{"code":"WORKSPACE_QUARANTINED"}')],
+    ['an interruption', rejected(422, '{"code":"WORKSPACE_INTERRUPTED"}')],
+    ['an expired assignment', rejected(504, '{"code":"ASSIGNMENT_EXPIRED"}')],
+    ['an invalid worker result', rejected(502, '{"code":"RESULT_INVALID"}')],
+    ['an offline worker', rejected(503, '{"code":"WORKER_OFFLINE"}')],
+    ['a busy worker', rejected(503, '{"code":"WORKER_BUSY"}')],
+    ['a full worker queue', rejected(429, '{"code":"WORKER_QUEUE_FULL"}')],
+    ['a quarantined worker', rejected(409, '{"code":"WORKER_QUARANTINED"}')],
+    ['an unavailable command service', rejected(503, '{"code":"COMMAND_UNAVAILABLE"}')],
+    ['an unavailable write service', rejected(503, '{"code":"WRITE_UNAVAILABLE"}')],
+    ['a server error without a code', rejected(502, 'Bad Gateway')],
+    ['a transport timeout', new WorkspaceToolHttpError('timeout')],
+    ['a transport failure', new WorkspaceToolHttpError('failed')],
+    ['an invalid response', new WorkspaceToolHttpError('invalid')],
+    ['an exhausted budget', new WorkspaceToolHttpError('insufficient_time')],
+    ['a lost generation lease', new WorkspaceToolHttpError('generation_lease_unavailable')],
+  ])('marks %s as an environment failure', (_case, error) => {
+    expect(workspaceErrorKind(error)).toBe('environment');
+  });
+
+  it.each([
+    ['a refused request', rejected(422, '{"code":"INVALID_REQUEST"}')],
+    ['an invalid path', rejected(422, '{"code":"INVALID_PATH"}')],
+    ['a missing path', rejected(422, '{"code":"NOT_FOUND"}')],
+    ['an edit conflict', rejected(409, '{"code":"EDIT_CONFLICT"}')],
+    ['an existing file', rejected(409, '{"code":"FILE_EXISTS"}')],
+    ['a command timeout', rejected(504, '{"code":"COMMAND_TIMEOUT"}')],
+    ['a disabled write', rejected(403, '{"code":"WRITE_DISABLED"}')],
+    ['a client error without a code', rejected(400, 'Bad Request')],
+    ['another error', new Error('Workspace tool request rejected')],
+  ])('leaves %s unmarked', (_case, error) => {
+    expect(workspaceErrorKind(error)).toBeUndefined();
   });
 });

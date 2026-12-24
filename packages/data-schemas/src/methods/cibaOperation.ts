@@ -94,7 +94,7 @@ const TERMINAL = new Set<CibaOperationState>([
   'unknown',
   'cancelled',
 ]);
-const ACTIVE = ['requires_approval', 'pending', 'approved', 'executing'];
+const ACTIVE: CibaOperationState[] = ['requires_approval', 'pending', 'approved', 'executing'];
 
 function scopeFilter(scope: CibaOperationScope | CibaOperationByOperationScope) {
   return {
@@ -137,7 +137,7 @@ export function createCibaOperationStore(mongoose: typeof import('mongoose')): C
         $or: [{ expiresAt: { $lte: now } }, { grantExpiresAt: { $lte: now } }],
       },
       { $set: { state: 'expired', updatedAt: now }, $inc: { version: 1 } },
-      { new: true },
+      { returnDocument: 'after' },
     ).lean();
     return expired ?? record;
   }
@@ -210,7 +210,7 @@ export function createCibaOperationStore(mongoose: typeof import('mongoose')): C
         },
         $inc: { attempts: 1, version: 1 },
       },
-      { new: true },
+      { returnDocument: 'after' },
     ).lean();
   }
 
@@ -237,7 +237,7 @@ export function createCibaOperationStore(mongoose: typeof import('mongoose')): C
         },
         $inc: { version: 1 },
       },
-      { new: true },
+      { returnDocument: 'after' },
     ).lean();
   }
 
@@ -254,7 +254,7 @@ export function createCibaOperationStore(mongoose: typeof import('mongoose')): C
         grantExpiresAt: { $gt: now },
       },
       { $set: { state: 'executing', updatedAt: now }, $inc: { version: 1 } },
-      { new: true },
+      { returnDocument: 'after' },
     ).lean();
   }
 
@@ -267,7 +267,7 @@ export function createCibaOperationStore(mongoose: typeof import('mongoose')): C
     return Model.findOneAndUpdate(
       { ...scopeFilter(scope), state: 'executing', version: expectedVersion },
       { $set: { state: result, updatedAt: now }, $inc: { version: 1 } },
-      { new: true },
+      { returnDocument: 'after' },
     ).lean();
   }
 
@@ -278,7 +278,7 @@ export function createCibaOperationStore(mongoose: typeof import('mongoose')): C
         state: { $in: ['requires_approval', 'pending', 'approved', 'executing'] },
       },
       { $set: { state: 'cancelled', updatedAt: now }, $inc: { version: 1 } },
-      { new: true },
+      { returnDocument: 'after' },
     ).lean();
   }
 
@@ -289,7 +289,7 @@ export function createCibaOperationStore(mongoose: typeof import('mongoose')): C
     return Model.findOneAndUpdate(
       { ...scopeFilter(scope), state: { $in: ['approved', 'executing'] } },
       { $set: { state: 'unknown', updatedAt: now }, $inc: { version: 1 } },
-      { new: true },
+      { returnDocument: 'after' },
     ).lean();
   }
 

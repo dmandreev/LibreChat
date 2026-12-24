@@ -81,7 +81,8 @@ function createHarness() {
     clearCloudFrontCookies: jest.fn(),
     setAuthTokens: jest.fn(async () => 'auth-token'),
     getTOTPSecret: jest.fn(async (stored?: string | null) => stored ?? null),
-    verifyTOTP: jest.fn(async () => true),
+    matchTOTPStep: jest.fn(async () => 1),
+    consumeTOTPStep: methods.consumeTOTPStep,
     verifyBackupCode: jest.fn(async () => false),
     generateBackupCodes: jest.fn(async () => ({
       plainCodes: ['plain-1'],
@@ -629,6 +630,7 @@ describe('cancel2FASetup', () => {
 
 const ORIGINAL_JWT_SECRET = process.env.JWT_SECRET;
 const ORIGINAL_ENFORCE_2FA = process.env.ENFORCE_TWO_FACTOR_AUTHENTICATION;
+const ORIGINAL_AZURE_ACCOUNT = process.env.AZURE_STORAGE_ACCOUNT_NAME;
 
 function mockResponse() {
   const res: { status: jest.Mock; json: jest.Mock } = {
@@ -657,7 +659,8 @@ function makeDeps(
     awaitAuthUserDocEviction: jest.fn().mockResolvedValue(undefined),
     getUserById: jest.fn().mockResolvedValue(null),
     getTOTPSecret: jest.fn().mockResolvedValue(null),
-    verifyTOTP: jest.fn().mockResolvedValue(false),
+    matchTOTPStep: jest.fn().mockResolvedValue(null),
+    consumeTOTPStep: jest.fn().mockResolvedValue(true),
     verifyBackupCode: jest.fn().mockResolvedValue(false),
     generateBackupCodes: jest.fn().mockResolvedValue({ plainCodes: [], codeObjects: [] }),
     updateTwoFactorEnrollment: jest.fn().mockResolvedValue(null),
@@ -669,6 +672,30 @@ function makeDeps(
     ...overrides,
   };
 }
+
+describe('two-factor sign-in', () => {
+  it('completes one of two simultaneous sign-ins with the same code', async () => {
+    const userId = await seedUser({ twoFactorEnabled: true, totpSecret: 'encrypted-secret' });
+    const tempToken = generateTwoFactorLoginChallengeToken(userId, process.env.JWT_SECRET!);
+    const { controllers } = createHarness();
+    const signIn = async () => {
+      const res = createResponse();
+      await controllers.verify2FAWithTempToken(
+        { body: { tempToken, token: '123456' } } as Parameters<
+          Controllers['verify2FAWithTempToken']
+        >[0],
+        res,
+      );
+      return res;
+    };
+
+    const responses = await Promise.all([signIn(), signIn()]);
+
+    expect(responses.map((res) => res.status.mock.calls[0][0]).sort()).toEqual([200, 401]);
+    const refused = responses.find((res) => res.status.mock.calls[0][0] === 401);
+    expect(refused?.json).toHaveBeenCalledWith({ message: 'Invalid 2FA code or backup code' });
+  });
+});
 
 describe('createEnrollmentControllers authMethod', () => {
   beforeEach(() => {
@@ -687,6 +714,40 @@ describe('createEnrollmentControllers authMethod', () => {
     } else {
       process.env.ENFORCE_TWO_FACTOR_AUTHENTICATION = ORIGINAL_ENFORCE_2FA;
     }
+    if (ORIGINAL_AZURE_ACCOUNT === undefined) delete process.env.AZURE_STORAGE_ACCOUNT_NAME;
+    else process.env.AZURE_STORAGE_ACCOUNT_NAME = ORIGINAL_AZURE_ACCOUNT;
+  });
+
+  it('filters a stored Azure avatar after a two-factor challenge', async () => {
+    process.env.AZURE_STORAGE_ACCOUNT_NAME = 'account';
+    const url = 'https://account.blob.core.windows.net/files/images/user-1/avatar.png';
+    const user = {
+      ...makeUser({ twoFactorEnabled: true, totpSecret: 'encrypted-secret' }),
+      avatar: `${url}?sv=1&sig=placeholder&manual=true`,
+    };
+    const tempToken = generateTwoFactorLoginChallengeToken(
+      'user-1',
+      process.env.JWT_SECRET!,
+      undefined,
+      'local',
+    );
+    const deps = makeDeps({
+      endpoint: 'https://account.blob.core.windows.net/files/',
+      getUserById: jest.fn().mockResolvedValue(user),
+      getTOTPSecret: jest.fn().mockResolvedValue('plain-secret'),
+      matchTOTPStep: jest.fn().mockResolvedValue(1),
+    });
+    const { verify2FAWithTempToken } = createEnrollmentControllers(deps);
+    const req = { body: { tempToken, token: '123456' } } as unknown as Parameters<
+      typeof verify2FAWithTempToken
+    >[0];
+    const res = mockResponse();
+    await verify2FAWithTempToken(req, res);
+    expect(res.json).toHaveBeenCalledWith({
+      token: 'jwt-token',
+      user: expect.objectContaining({ avatar: `${url}?manual=true` }),
+    });
+    expect(user.avatar).toContain('sig=');
   });
 
   it('records local when a password login completes a TOTP challenge', async () => {
@@ -701,7 +762,7 @@ describe('createEnrollmentControllers authMethod', () => {
     const deps = makeDeps({
       getUserById: jest.fn().mockResolvedValue(user),
       getTOTPSecret: jest.fn().mockResolvedValue('plain-secret'),
-      verifyTOTP: jest.fn().mockResolvedValue(true),
+      matchTOTPStep: jest.fn().mockResolvedValue(1),
       setAuthTokens,
     });
     const { verify2FAWithTempToken } = createEnrollmentControllers(deps);
@@ -728,7 +789,7 @@ describe('createEnrollmentControllers authMethod', () => {
     const deps = makeDeps({
       getUserById: jest.fn().mockResolvedValue(user),
       getTOTPSecret: jest.fn().mockResolvedValue('plain-secret'),
-      verifyTOTP: jest.fn().mockResolvedValue(true),
+      matchTOTPStep: jest.fn().mockResolvedValue(1),
       setAuthTokens,
     });
     const { verify2FAWithTempToken } = createEnrollmentControllers(deps);
@@ -782,7 +843,7 @@ describe('createEnrollmentControllers authMethod', () => {
     const deps = makeDeps({
       getUserById: jest.fn().mockResolvedValue(user),
       getTOTPSecret: jest.fn().mockResolvedValue('plain-secret'),
-      verifyTOTP: jest.fn().mockResolvedValue(true),
+      matchTOTPStep: jest.fn().mockResolvedValue(1),
       setAuthTokens,
     });
     const { verify2FAWithTempToken } = createEnrollmentControllers(deps);
@@ -814,7 +875,7 @@ describe('createEnrollmentControllers authMethod', () => {
     const deps = makeDeps({
       getUserById: jest.fn().mockResolvedValue(user),
       getTOTPSecret: jest.fn().mockResolvedValue('plain-secret'),
-      verifyTOTP: jest.fn().mockResolvedValue(true),
+      matchTOTPStep: jest.fn().mockResolvedValue(1),
       setAuthTokens,
     });
     const { verify2FAWithTempToken } = createEnrollmentControllers(deps);
@@ -850,7 +911,7 @@ describe('createEnrollmentControllers authMethod', () => {
     const deps = makeDeps({
       getUserById: jest.fn().mockResolvedValue(user),
       getTOTPSecret: jest.fn().mockResolvedValue('plain-secret'),
-      verifyTOTP: jest.fn().mockResolvedValue(true),
+      matchTOTPStep: jest.fn().mockResolvedValue(1),
       setAuthTokens,
     });
     const { verify2FAWithTempToken } = createEnrollmentControllers(deps);
@@ -884,7 +945,7 @@ describe('createEnrollmentControllers authMethod', () => {
     const deps = makeDeps({
       getUserById: jest.fn().mockResolvedValue(pendingUser),
       getTOTPSecret: jest.fn().mockResolvedValue('plain-secret'),
-      verifyTOTP: jest.fn().mockResolvedValue(true),
+      matchTOTPStep: jest.fn().mockResolvedValue(1),
       generateBackupCodes: jest.fn().mockResolvedValue({
         plainCodes: ['backup-code'],
         codeObjects: [{ codeHash: 'hash', used: false }],

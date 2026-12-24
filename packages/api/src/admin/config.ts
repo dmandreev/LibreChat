@@ -28,6 +28,9 @@ import {
   getConfigEntryIdentity,
   unsetConfigPaths,
   getConfigRevision,
+  parseConfigRevision,
+  getPlatformSectionFingerprint,
+  verifiedPlatformSections,
   isConfigEntryError,
   isConfigRecordPath,
   pruneEmptyAncestors,
@@ -63,6 +66,7 @@ import {
   MAX_CONFIG_PATH_DEPTH,
   getDefaultConfigPriority,
   BASE_CONFIG_PRINCIPAL_ID,
+  SystemCapabilities,
   isConfigRevisionConflict,
   ConfigRevisionConflictError,
   isConfigOverrideStateEmpty,
@@ -123,6 +127,7 @@ import type { TCustomConfig } from 'librechat-data-provider';
 import type { Response } from 'express';
 import type { CapabilityUser } from '~/middleware/capabilities';
 import type { ConfigReloadReport } from '~/app/invalidation';
+import type { RefusedReference } from '~/app/destinations';
 import type { EnvReferencePolicy } from '~/app/allowlist';
 import type { ConfigSecretRename } from './secrets';
 import type { SecretReentryIssue } from './binding';
@@ -151,6 +156,7 @@ import {
 import {
   SECRET_BINDINGS,
   REBINDING_SECTIONS,
+  getPlatformSections,
   getSecretBindingKey,
   getRebindingIdentity,
   toIgnoredSecretOverride,
@@ -176,6 +182,7 @@ import {
   getWebSearchReentryIssues,
 } from './binding';
 import { getConfigPartition, getActivePartition, runInPartition } from './partition';
+import { getDestinationIssues, getStoredAddressIssues } from './addresses';
 import { buildAdminConfigMeta, getCatalogModelsTtlMs } from './meta';
 import { createAdminAuditEmitter, configTarget } from './audit';
 import { trackLangfuseTransition } from '~/langfuse/tracking';
@@ -195,6 +202,58 @@ const PROCESS_MCP_CONFIG_ERROR =
   'Process-backed MCP servers can only be configured in librechat.yaml';
 const LANGFUSE_HEADERS_CONFIG_ERROR =
   'Langfuse request headers can only be configured in librechat.yaml';
+const SPEECH_HEADERS_CONFIG_ERROR =
+  'Speech request headers can only be configured in librechat.yaml';
+
+const SPEECH_HEADERS_PATHS: readonly (readonly string[])[] = [
+  ['speech', 'tts', 'openai', 'headers'],
+  ['speech', 'stt', 'openai', 'headers'],
+];
+
+/**
+ * Whether `record` carries any key matching `segments` (nested or dotted at any depth,
+ * including descendants beneath the final segment).
+ */
+function hasPathInRecord(record: unknown, segments: readonly string[]): boolean {
+  if (record == null || typeof record !== 'object' || Array.isArray(record)) {
+    return false;
+  }
+  const full = segments.join('.');
+  for (const [key, value] of Object.entries(record as Record<string, unknown>)) {
+    if (key === full || key.startsWith(`${full}.`)) {
+      return true;
+    }
+    for (let i = 1; i < segments.length; i++) {
+      const prefix = segments.slice(0, i).join('.');
+      if (key === prefix && hasPathInRecord(value, segments.slice(i))) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function isSpeechHeadersFieldPath(fieldPath: string, value?: unknown): boolean {
+  for (const segments of SPEECH_HEADERS_PATHS) {
+    const full = segments.join('.');
+    if (fieldPath === full || fieldPath.startsWith(`${full}.`)) {
+      return true;
+    }
+    for (let i = 1; i < segments.length; i++) {
+      if (
+        fieldPath === segments.slice(0, i).join('.') &&
+        hasPathInRecord(value, segments.slice(i))
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function hasSpeechHeadersOverride(rawOverrides: Record<string, unknown>): boolean {
+  return SPEECH_HEADERS_PATHS.some((segments) => hasPathInRecord(rawOverrides, segments));
+}
 
 /**
  * Langfuse export headers carry proxy/gateway credentials, but they are a map
@@ -610,7 +669,7 @@ function filterInterfaceOverride(iface: Record<string, unknown>): {
 /** A failure a field guard answers with 400: a message and a stable code. */
 interface FieldGuardError {
   error: string;
-  code: 'PROCESS_MCP_CONFIG' | 'LANGFUSE_HEADERS_CONFIG' | 'SECRET_PATH';
+  code: 'PROCESS_MCP_CONFIG' | 'LANGFUSE_HEADERS_CONFIG' | 'SPEECH_HEADERS_CONFIG' | 'SECRET_PATH';
 }
 
 /** Why a field write at `fieldPath` is refused outright, checked before anything is read. */
@@ -620,6 +679,9 @@ function getFieldWriteError(fieldPath: string, value: unknown): FieldGuardError 
   }
   if (isLangfuseHeadersFieldPath(fieldPath)) {
     return { error: LANGFUSE_HEADERS_CONFIG_ERROR, code: 'LANGFUSE_HEADERS_CONFIG' };
+  }
+  if (isSpeechHeadersFieldPath(fieldPath, value)) {
+    return { error: SPEECH_HEADERS_CONFIG_ERROR, code: 'SPEECH_HEADERS_CONFIG' };
   }
   if (isConfigSecretDescendantPath(fieldPath)) {
     return {
@@ -965,7 +1027,11 @@ export interface AdminConfigDeps {
     user: CapabilityUser,
     sections: ConfigSection[],
   ) => Promise<{ broad: boolean; sections: Set<string> }>;
-  hasCapability?: (user: CapabilityUser, capability: SystemCapability) => Promise<boolean>;
+  hasCapability?: (
+    user: CapabilityUser,
+    capability: SystemCapability,
+    options?: { platformOnly?: boolean },
+  ) => Promise<boolean>;
   getAppConfig?: (options?: {
     role?: string;
     userId?: string;
@@ -1205,6 +1271,7 @@ export function redactConfigForResponse(config: ConfigRecord): ConfigResponse {
     safeConfig.overrides = withoutStoredSecretBindings(safeConfig.overrides);
     redactConfigSecrets(safeConfig.overrides, { previewPlaintext: true });
   }
+  delete safeConfig.platformSections;
   return { ...safeConfig, revision: getConfigRevision(config) };
 }
 
@@ -1471,6 +1538,13 @@ type RemovalStop =
 
 /** What a removal plans instead of a write: a stop, or nothing to change (`status: 200`). */
 type RemovalResult = RemovalStop | { status: 200 };
+
+/** A planned write stopped because it leaves `${NAME}` references without a paired address. */
+class ConfigDestinationError extends Error {
+  constructor(readonly issues: ConfigOverrideIssue[]) {
+    super('Config write uses a variable at an address it is not paired with');
+  }
+}
 
 /** Whether a planned document leaves `stored` as it is, so a retry has nothing to write. */
 function isUnchangedDocument(
@@ -1771,6 +1845,8 @@ const MCP_SECTIONS = new Set<string>(MCP_SERVER_SECTIONS);
 
 /** A removal enters no secret: whatever credential it leaves in place was kept. */
 const NO_ENTERED_SECRETS: ReadonlySet<string> = new Set();
+
+const NO_SECTIONS: ReadonlySet<string> = new Set();
 
 /** Whether a path holds Azure groups or anything in them: `endpoints`, and all of its Azure section. */
 function isAzureGroupPath(segments: readonly string[]): boolean {
@@ -2638,6 +2714,138 @@ export function createAdminConfigHandlers(deps: AdminConfigDeps): {
     isLangfusePromptSyncAvailable = () => false,
   } = deps;
 
+  /** Trust is minted from the platform capability, never from a request body or tenant role. */
+  async function canStampPlatform(user: CapabilityUser): Promise<boolean> {
+    return hasCapability(user, SystemCapabilities.MANAGE_CONFIGS, { platformOnly: true });
+  }
+
+  function stampSections(
+    stored: ConfigRecord | null,
+    draft: ConfigDraft,
+    platform: boolean,
+    principalType: PrincipalType,
+    principalId: string,
+    tenantId: string | undefined,
+    revision: ConfigRevision,
+    saved: ReadonlySet<string> = NO_SECTIONS,
+  ): ConfigDraft {
+    const baseInTenant = tenantId != null && isBaseConfigPrincipal({ principalType, principalId });
+    const previous = baseInTenant
+      ? {}
+      : verifiedPlatformSections(
+          {
+            overrides: stored?.overrides ?? {},
+            tombstones: stored?.tombstones ?? [],
+            configVersion: stored?.configVersion,
+          },
+          stored?.platformSections,
+        );
+    const version =
+      revision === ABSENT_CONFIG_REVISION
+        ? 1
+        : (parseConfigRevision(revision)?.configVersion ?? 0) + 1;
+    const sections = new Set([
+      ...Object.keys(stored?.overrides ?? {}),
+      ...Object.keys(draft.overrides),
+      ...(stored?.tombstones ?? []).map(getTopLevelSection),
+      ...draft.tombstones.map(getTopLevelSection),
+    ]);
+    const stamps: Record<string, string> = {};
+    for (const section of sections) {
+      const before =
+        stored &&
+        getPlatformSectionFingerprint(section, {
+          overrides: stored.overrides ?? {},
+          tombstones: stored.tombstones ?? [],
+        });
+      const after = getPlatformSectionFingerprint(section, draft);
+      const changed = before !== after;
+      /** Saving a section as it is approves it as much as changing it does. */
+      const approved = platform && !baseInTenant && (changed || saved.has(section));
+      if (approved || (!changed && previous[section])) {
+        stamps[section] = `${version}:${after}`;
+      }
+    }
+    return Object.keys(stamps).length > 0 ? { ...draft, platformSections: stamps } : draft;
+  }
+
+  /** Whether a platform admin's save adds a stamp to a stored section it does not change. */
+  function addsStamp(
+    stored: ConfigRecord | null,
+    platform: boolean,
+    saved: ReadonlySet<string>,
+  ): boolean {
+    if (!stored || !platform || (stored.tenantId && isBaseConfigPrincipal(stored))) {
+      return false;
+    }
+    const stamped = getPlatformSections(stored);
+    return [...saved].some((section) => section in stored.overrides && !stamped.has(section));
+  }
+
+  /**
+   * Stops a planned write that leaves a `${NAME}` reference, its own or one whose platform stamp
+   * it takes away, without an address the name is paired with. Judged on librechat.yaml and the
+   * active Base, as every other check of a write.
+   */
+  function assertDestinations({
+    stored,
+    draft,
+    base,
+    baseConfig,
+    principal,
+    platform,
+    saved,
+  }: {
+    stored: ConfigRecord | null;
+    draft: ConfigDraft;
+    base: ConfigRecord | null;
+    baseConfig: AppConfig | undefined;
+    principal: Pick<ConfigRecord, 'principalType' | 'principalId' | 'tenantId'>;
+    platform: boolean;
+    saved?: ReadonlySet<string>;
+  }): void {
+    if (!baseConfig) {
+      return;
+    }
+    const { principalType, principalId, tenantId } = principal;
+    const judge = (layer: ConfigOverrideLayer): RefusedReference[] => {
+      const refused: RefusedReference[] = [];
+      mergeOverrideLayers(baseConfig, base ? [base, layer] : [layer], {
+        envPolicy: getEnvPolicy(baseConfig.config ?? {}),
+        rederiveEndpoints: true,
+        onRefused: (reference) => refused.push(reference),
+      });
+      return refused;
+    };
+    const revision = stored ? getConfigRevision(stored) : ABSENT_CONFIG_REVISION;
+    const planned = stampSections(
+      stored,
+      draft,
+      platform,
+      principalType,
+      principalId,
+      tenantId,
+      revision,
+      saved,
+    );
+    const refused = judge({
+      ...planned,
+      ...principal,
+      configVersion: (parseConfigRevision(revision)?.configVersion ?? 0) + 1,
+    });
+    if (refused.length === 0) {
+      return;
+    }
+    const issues = getDestinationIssues({
+      candidate: draft.overrides,
+      refused,
+      known: stored ? judge(stored) : [],
+    });
+    if (issues.length > 0) {
+      throw new ConfigDestinationError(issues);
+    }
+  }
+
   const envAllowlist = parseEnvAllowlist(overrideEnvAllowlist);
 
   const emitAudit = createAdminAuditEmitter({
@@ -2779,6 +2987,9 @@ export function createAdminConfigHandlers(deps: AdminConfigDeps): {
     if (isConfigPathError(error)) {
       return invalidPathResponse(res, error);
     }
+    if (error instanceof ConfigDestinationError) {
+      return invalidOverrideResponse(res, error.issues);
+    }
     throw error;
   }
 
@@ -2802,6 +3013,7 @@ export function createAdminConfigHandlers(deps: AdminConfigDeps): {
     expectedRevision: ConfigRevision | undefined,
     scope: WriteScope,
     loadedBase?: AppConfig,
+    platform = false,
   ): Promise<ConfigMutationOutcome<RemovalResult>> {
     const paths = getRemovalPaths(target);
     const needsBase =
@@ -2812,11 +3024,28 @@ export function createAdminConfigHandlers(deps: AdminConfigDeps): {
       ? (loadedBase ?? (await getBaseAppConfig(scope.tenantId)))
       : undefined;
     const base: Partial<TCustomConfig> = baseConfig?.config ?? {};
+    let current: ConfigRecord | null = null;
     return runConfigMutation<RemovalResult>(
       {
-        read: () => readScopedConfig(principalType, principalId, scope),
+        read: async () => {
+          current = await readScopedConfig(principalType, principalId, scope);
+          return current;
+        },
         write: (draft, revision) =>
-          writeConfigDocument(principalType, principalId, draft, revision),
+          writeConfigDocument(
+            principalType,
+            principalId,
+            stampSections(
+              current,
+              draft,
+              platform,
+              principalType,
+              principalId,
+              scope.tenantId,
+              revision,
+            ),
+            revision,
+          ),
       },
       async (stored) => {
         if (!stored && !removal.tombstone) {
@@ -2855,15 +3084,27 @@ export function createAdminConfigHandlers(deps: AdminConfigDeps): {
         if (isUnchangedDocument(stored, { priority, ...bound })) {
           return { draft: null, result: { status: 200 } };
         }
-        return {
-          draft: {
-            principalModel: stored?.principalModel ?? principalModel(principalType),
-            priority,
-            overrides: bound.overrides,
-            tombstones: bound.tombstones,
-            isActive: stored?.isActive ?? true,
-          },
+        const draft = {
+          principalModel: stored?.principalModel ?? principalModel(principalType),
+          priority,
+          overrides: bound.overrides,
+          tombstones: bound.tombstones,
+          isActive: stored?.isActive ?? true,
         };
+        const principal = { principalType, principalId, tenantId: scope.tenantId };
+        const [judgedBase, activeBase] = await Promise.all([
+          baseConfig ?? getBaseAppConfig(scope.tenantId),
+          isBaseConfigPrincipal(principal) ? null : readActiveBase(scope.tenantId),
+        ]);
+        assertDestinations({
+          stored,
+          draft,
+          platform,
+          principal,
+          base: activeBase,
+          baseConfig: judgedBase,
+        });
+        return { draft };
       },
       { expectedRevision },
     );
@@ -2880,8 +3121,11 @@ export function createAdminConfigHandlers(deps: AdminConfigDeps): {
     return getAppConfig({ tenantId, baseOnly: true });
   }
 
-  function getEnvPolicy(baseYaml: Partial<TCustomConfig>): EnvReferencePolicy {
-    return createEnvReferencePolicy({ config: baseYaml, allowlist: envAllowlist });
+  function getEnvPolicy(
+    baseYaml: Partial<TCustomConfig>,
+    sections?: ReadonlySet<string>,
+  ): EnvReferencePolicy {
+    return createEnvReferencePolicy({ config: baseYaml, allowlist: envAllowlist, sections });
   }
 
   /**
@@ -3095,7 +3339,16 @@ export function createAdminConfigHandlers(deps: AdminConfigDeps): {
   ): Promise<ConfigRecord | null> {
     const revision = getConfigRevision(written);
     if (previous) {
-      return writeConfigDocument(principalType, principalId, toConfigDraft(previous), revision);
+      const draft = toConfigDraft(previous);
+      const sections = verifiedPlatformSections(previous, previous.platformSections);
+      const version = (parseConfigRevision(revision)?.configVersion ?? 0) + 1;
+      draft.platformSections = Object.fromEntries(
+        Object.keys(sections).map((section) => [
+          section,
+          `${version}:${getPlatformSectionFingerprint(section, draft)}`,
+        ]),
+      );
+      return writeConfigDocument(principalType, principalId, draft, revision);
     }
     await deleteConfig(principalType, principalId, undefined, { expectedRevision: revision });
     return null;
@@ -3163,9 +3416,15 @@ export function createAdminConfigHandlers(deps: AdminConfigDeps): {
       base: ConfigRecord | null,
     ) => Promise<ConfigMutationPlan<T>>,
     expectedRevision: ConfigRevision | undefined,
+    baseConfig: AppConfig | undefined,
+    platform: boolean,
+    saved: ReadonlySet<string>,
   ): Promise<FloorOutcome<T>> {
     const readsBase = yaml != null && !isBaseConfigPrincipal({ principalType, principalId });
-    const attempt: { base: ConfigRecord | null } = { base: null };
+    const attempt: { base: ConfigRecord | null; stored: ConfigRecord | null } = {
+      base: null,
+      stored: null,
+    };
     const floorOver = (base: ConfigRecord | null): Partial<TCustomConfig> => {
       if (yaml == null) {
         return {};
@@ -3180,12 +3439,41 @@ export function createAdminConfigHandlers(deps: AdminConfigDeps): {
             readsBase ? readActiveBase(scope.tenantId) : null,
           ]);
           attempt.base = base;
+          attempt.stored = stored;
           return stored;
         },
         write: (draft, revision) =>
-          writeConfigDocument(principalType, principalId, draft, revision),
+          writeConfigDocument(
+            principalType,
+            principalId,
+            stampSections(
+              attempt.stored,
+              draft,
+              platform,
+              principalType,
+              principalId,
+              scope.tenantId,
+              revision,
+              saved,
+            ),
+            revision,
+          ),
       },
-      (stored) => plan(stored, floorOver(attempt.base), attempt.base),
+      async (stored) => {
+        const planned = await plan(stored, floorOver(attempt.base), attempt.base);
+        if (planned.draft && yaml != null) {
+          assertDestinations({
+            stored,
+            platform,
+            saved,
+            draft: planned.draft,
+            base: attempt.base,
+            baseConfig,
+            principal: { principalType, principalId, tenantId: scope.tenantId },
+          });
+        }
+        return planned;
+      },
       { expectedRevision },
     );
     if (!readsBase) {
@@ -3449,6 +3737,10 @@ export function createAdminConfigHandlers(deps: AdminConfigDeps): {
         return errorResponse(res, 400, 'LANGFUSE_HEADERS_CONFIG', LANGFUSE_HEADERS_CONFIG_ERROR);
       }
 
+      if (hasSpeechHeadersOverride(rawOverrides)) {
+        return errorResponse(res, 400, 'SPEECH_HEADERS_CONFIG', SPEECH_HEADERS_CONFIG_ERROR);
+      }
+
       if (priority != null && !isValidPriority(priority)) {
         return invalidPriorityResponse(res);
       }
@@ -3570,7 +3862,10 @@ export function createAdminConfigHandlers(deps: AdminConfigDeps): {
         }
       }
 
-      const envPolicy = getEnvPolicy(baseYaml);
+      const envPolicy = getEnvPolicy(
+        baseYaml,
+        hasBroadManage ? undefined : new Set(overrideSections),
+      );
       const envIssues = getEnvReferenceIssues(filteredOverrides, envPolicy);
       if (envIssues.length > 0) {
         return invalidOverrideResponse(res, envIssues);
@@ -3629,6 +3924,14 @@ export function createAdminConfigHandlers(deps: AdminConfigDeps): {
             if (issues.length > 0) {
               return { draft: null, result: { status: 400, issues } };
             }
+            const addressIssues = getStoredAddressIssues({
+              candidate: preserved,
+              stored: stored?.overrides,
+              yaml: baseYaml,
+            });
+            if (addressIssues.length > 0) {
+              return { draft: null, result: { status: 400, issues: addressIssues } };
+            }
             /** A changed URL beside a stored key that stays needs that key entered again. */
             const candidate = replaceConfigOverrides(storedState, preserved);
             const reentry = getKeptKeyReentryIssues(stored, candidate, entered, baseConfig);
@@ -3676,6 +3979,9 @@ export function createAdminConfigHandlers(deps: AdminConfigDeps): {
             };
           },
           expected.value,
+          baseConfig,
+          await canStampPlatform(user),
+          new Set<string>(overrideSections),
         );
       } catch (error) {
         return await writeFailureResponse(res, error, principalType, principalId);
@@ -3933,7 +4239,10 @@ export function createAdminConfigHandlers(deps: AdminConfigDeps): {
         }
       }
 
-      const envPolicy = getEnvPolicy(baseYaml);
+      const envPolicy = getEnvPolicy(
+        baseYaml,
+        hasBroadManage ? undefined : new Set(managedSections),
+      );
       const envIssues = validEntries.flatMap(({ target, value }) =>
         getEnvReferenceIssues(value, envPolicy, target.segments),
       );
@@ -3953,8 +4262,10 @@ export function createAdminConfigHandlers(deps: AdminConfigDeps): {
         | { status: 400; renameIssue: string }
         | { status: 400; reentry: SecretReentryIssue[] }
         | { status: 400; mcpReentry: SecretReentry };
+      const saved = new Set(actionable.map(({ segments }) => segments[0]));
       let outcome;
       try {
+        const platform = await canStampPlatform(user);
         outcome = await runOnValidationFloor<PatchStop>(
           principalType,
           principalId,
@@ -3998,6 +4309,14 @@ export function createAdminConfigHandlers(deps: AdminConfigDeps): {
               applyPatchSteps(toConfigOverrideState(stored), steps),
               entryRenames,
             );
+            const addressIssues = getStoredAddressIssues({
+              candidate: state.overrides,
+              stored: stored?.overrides,
+              yaml: baseYaml,
+            });
+            if (addressIssues.length > 0) {
+              return { draft: null, result: { status: 400, issues: addressIssues } };
+            }
             /** A changed URL beside a stored key that stays needs that key entered again. */
             const reentry = getKeptKeyReentryIssues(stored, state, entered, baseConfig);
             if (reentry.length > 0) {
@@ -4027,7 +4346,10 @@ export function createAdminConfigHandlers(deps: AdminConfigDeps): {
               stored?.priority ??
               getDefaultConfigPriority({ principalType, principalId });
             /** A retry that finds every value already stored has nothing to write. */
-            if (isUnchangedDocument(stored, { priority, ...bound })) {
+            if (
+              isUnchangedDocument(stored, { priority, ...bound }) &&
+              !addsStamp(stored, platform, saved)
+            ) {
               return { draft: null, result: { status: 200 } };
             }
             return {
@@ -4041,6 +4363,9 @@ export function createAdminConfigHandlers(deps: AdminConfigDeps): {
             };
           },
           expected.value,
+          baseConfig,
+          platform,
+          saved,
         );
       } catch (error) {
         return await writeFailureResponse(res, error, principalType, principalId);
@@ -4079,12 +4404,15 @@ export function createAdminConfigHandlers(deps: AdminConfigDeps): {
         const changed = actionable.filter((target) =>
           isChangedConfigLocation(target.segments, after, before),
         );
+        /** Values saved again as they were are recorded as such: that approved their sections. */
+        const recorded =
+          changed.length === 0 && previous?.priority === config.priority ? actionable : changed;
         await emitAudit(req, {
           action: previous == null ? 'config.created' : 'config.updated',
           target: configTarget(principalType, principalId),
           metadata: {
             operation: 'patch',
-            fieldPaths: changed.map(describeFieldTarget).join(','),
+            fieldPaths: recorded.map(describeFieldTarget).join(','),
             ...(previous != null &&
               previous.priority !== config.priority && { priority: config.priority }),
             ...(renames.renames.length > 0 && { renames: describeRenames(renames.renames) }),
@@ -4245,6 +4573,7 @@ export function createAdminConfigHandlers(deps: AdminConfigDeps): {
           expected.value,
           scope,
           mcpBase,
+          await canStampPlatform(user),
         );
       } catch (error) {
         return await writeFailureResponse(res, error, principalType, principalId);
@@ -4367,7 +4696,12 @@ export function createAdminConfigHandlers(deps: AdminConfigDeps): {
       let config: ConfigRecord | null;
       let changed: boolean;
       try {
-        if (target.entry || isBoundRemoval(target)) {
+        /** A removal takes the platform stamp off its section, which `${NAME}` uses may need. */
+        const isStamped = async () => {
+          const stored = await readStoredConfig(principalType, principalId);
+          return stored?.platformSections?.[target.segments[0]] != null;
+        };
+        if (target.entry || isBoundRemoval(target) || (await isStamped())) {
           const outcome = await removeConfigPath(
             principalType,
             principalId,
@@ -4375,6 +4709,8 @@ export function createAdminConfigHandlers(deps: AdminConfigDeps): {
             { tombstone: false },
             expected.value,
             await resolveWriteScope(principalType, principalId),
+            undefined,
+            await canStampPlatform(user),
           );
           if (!outcome.written && outcome.result.status !== 200) {
             return removalStopResponse(res, outcome.result);
@@ -4544,7 +4880,10 @@ export function createAdminConfigHandlers(deps: AdminConfigDeps): {
           : resolveWriteReadAccess(user, hasBroadManage, managedSections),
       ]);
       const baseYaml: Partial<TCustomConfig> = baseConfig?.config ?? {};
-      const envPolicy = getEnvPolicy(baseYaml);
+      const envPolicy = getEnvPolicy(
+        baseYaml,
+        hasBroadManage ? undefined : new Set(managedSections),
+      );
       for (const change of changes) {
         if (
           change.op === 'rename' &&
@@ -4595,6 +4934,12 @@ export function createAdminConfigHandlers(deps: AdminConfigDeps): {
         | { kind: 'change'; failure: ChangeFailure };
       type ChangesResult = { report: ChangesReport; stop?: never } | { stop: ChangesStop };
 
+      const platform = await canStampPlatform(user);
+      const saved = new Set(
+        changes
+          .filter(({ op }) => SERVER_WRITE_OPS.has(op))
+          .map(({ target }) => target.segments[0]),
+      );
       const plan = async (
         stored: ConfigRecord | null,
         floor: Partial<TCustomConfig>,
@@ -4698,7 +5043,7 @@ export function createAdminConfigHandlers(deps: AdminConfigDeps): {
         /** As on PUT, a priority for an existing principal without a document creates one that
          *  holds it. */
         const priorityChanged = requestedPriority != null && requestedPriority !== stored?.priority;
-        if (!documentChanged && !priorityChanged) {
+        if (!documentChanged && !priorityChanged && !addsStamp(stored, platform, saved)) {
           return { draft: null, result: { report } };
         }
         let planned = state;
@@ -4720,6 +5065,14 @@ export function createAdminConfigHandlers(deps: AdminConfigDeps): {
           );
           if (issues.length > 0) {
             return { draft: null, result: { stop: { kind: 'issues', issues } } };
+          }
+          const addressIssues = getStoredAddressIssues({
+            candidate: state.overrides,
+            stored: stored?.overrides,
+            yaml: baseYaml,
+          });
+          if (addressIssues.length > 0) {
+            return { draft: null, result: { stop: { kind: 'issues', issues: addressIssues } } };
           }
           /** Judged on the values the batch ends up storing: a credential a change kept,
            *  carried or renamed from the stored document was not entered again. */
@@ -4748,22 +5101,22 @@ export function createAdminConfigHandlers(deps: AdminConfigDeps): {
             envPolicy,
           });
         }
+        const draft = {
+          principalModel: principalModel(principalType),
+          priority:
+            requestedPriority ??
+            stored?.priority ??
+            getDefaultConfigPriority({ principalType, principalId }),
+          overrides: planned.overrides,
+          tombstones: planned.tombstones,
+          isActive: stored?.isActive ?? true,
+        };
         if (dryRun) {
+          const principal = { principalType, principalId, tenantId: scope.tenantId };
+          assertDestinations({ stored, draft, base, baseConfig, principal, platform, saved });
           return { draft: null, result: { report: { ...report, planned } } };
         }
-        return {
-          draft: {
-            principalModel: principalModel(principalType),
-            priority:
-              requestedPriority ??
-              stored?.priority ??
-              getDefaultConfigPriority({ principalType, principalId }),
-            overrides: planned.overrides,
-            tombstones: planned.tombstones,
-            isActive: stored?.isActive ?? true,
-          },
-          result: { report },
-        };
+        return { draft, result: { report } };
       };
 
       let outcome;
@@ -4775,6 +5128,9 @@ export function createAdminConfigHandlers(deps: AdminConfigDeps): {
           baseYaml,
           plan,
           expected.value,
+          baseConfig,
+          platform,
+          saved,
         );
       } catch (error) {
         return await writeFailureResponse(res, error, principalType, principalId);

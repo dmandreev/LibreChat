@@ -3,8 +3,12 @@ import {
   runGrantFailureReasonSchema,
   mergeScheduleMCPReceipts,
 } from 'librechat-data-provider';
-import type { ScheduleMCPOutcome, ScheduleRunStatus } from 'librechat-data-provider';
-import type { Model } from 'mongoose';
+import type {
+  RunGrantFailureReason,
+  ScheduleMCPOutcome,
+  ScheduleRunStatus,
+} from 'librechat-data-provider';
+import type { Model, QueryFilter, QueryOptions } from 'mongoose';
 import type {
   TriggerRun,
   TriggerRunRef,
@@ -184,6 +188,7 @@ const columns: Record<Field, string> = {
   chatProjectId: 'chatProjectId',
   mcp: 'mcp',
   error: 'error',
+  withheld: 'withheld',
   firedAt: 'firedAt',
   settledAt: 'settledAt',
   revision: 'configRevision',
@@ -218,6 +223,7 @@ const read: { [K in Field]: (row: Row) => TriggerRun[K] | undefined } = {
   chatProjectId: (row) => row.chatProjectId,
   mcp: (row) => row.mcp,
   error: (row) => row.error,
+  withheld: (row) => row.withheld,
   firedAt: (row) => row.firedAt,
   settledAt: (row) => row.settledAt,
   revision: (row) => row.configRevision,
@@ -286,7 +292,7 @@ function fill(row: TriggerRunRow, ref: TriggerRunRef, at: Place): TriggerRunRow 
  * What on a row refuses its run: a tool that found no authorization it could use unattended,
  * or a grant failure that is not replayed.
  */
-const refusals = (): Record<string, unknown>[] => [
+const refusals = (): QueryFilter<IScheduleRun>[] => [
   { 'mcp.detail': 'unattended_auth_required' },
   {
     mcp: {
@@ -302,7 +308,7 @@ const refusals = (): Record<string, unknown>[] => [
 // Keep an acquiring or recovering reservation active and discoverable until its
 // creator is admitted or cancellation has finished releasing the hold.
 const fixedHoldPending = [
-  { fixedScheduleAdmission: 'acquiring' },
+  { fixedScheduleAdmission: 'acquiring' as const },
   { fixedScheduleTarget: { $exists: true }, fixedScheduleCancelledTarget: { $exists: true } },
 ];
 
@@ -383,6 +389,8 @@ export type TriggerRuns = {
   ) => Promise<boolean>;
   /** Adds what an accepted fire learned to the row it reserved, matched by its conversation. */
   detail: (ref: TriggerRunRef, details: TriggerRunDetails) => Promise<void>;
+  /** Records why a run goes without tools its agent has. The first reason is kept. */
+  withhold: (ref: TriggerRunRef, reason: RunGrantFailureReason) => Promise<void>;
   /**
    * Records that an abort was requested, without freeing the run's capacity: the run keeps
    * its place until its owner writes a terminal outcome. `false` when no active run is on
@@ -550,6 +558,7 @@ type RecentField =
   | 'status'
   | 'firedAt'
   | 'error'
+  | 'withheld'
   | 'conversationId'
   | 'reply'
   | 'manualAdmitted';
@@ -558,6 +567,7 @@ const RECENT: readonly RecentField[] = [
   'status',
   'firedAt',
   'error',
+  'withheld',
   'conversationId',
   'manualAdmitted',
   'reply',
@@ -609,7 +619,15 @@ export function createTriggerRuns(mongoose: typeof import('mongoose')): TriggerR
       // eslint-disable-next-line no-restricted-syntax -- Index DDL; tenant isolation scopes reads and writes, not index drops.
       await Run().collection.dropIndex(name);
     } catch (error) {
-      if ((error as { code?: number })?.code !== INDEX_NOT_FOUND) throw error;
+      // Newer servers may already acknowledge a missing index; older ones return IndexNotFound.
+      if (
+        typeof error !== 'object' ||
+        error == null ||
+        (!('code' in error && error.code === INDEX_NOT_FOUND) &&
+          !('codeName' in error && error.codeName === 'IndexNotFound'))
+      ) {
+        throw error;
+      }
     }
   }
 
@@ -862,6 +880,16 @@ export function createTriggerRuns(mongoose: typeof import('mongoose')): TriggerR
     );
   }
 
+  async function withhold(ref: TriggerRunRef, reason: RunGrantFailureReason): Promise<void> {
+    const at = where(ref);
+    if (at == null) return;
+    await Run().updateOne(
+      { ...at, withheld: { $exists: false } },
+      { $set: { withheld: reason } },
+      { runValidators: true },
+    );
+  }
+
   /**
    * The stamp is RENEWED per attempt, not first-wins: the fences read
    * `abortRequestedAt` for freshness, and a retry abort signalled against a live
@@ -955,7 +983,7 @@ export function createTriggerRuns(mongoose: typeof import('mongoose')): TriggerR
       tenantId: fixed.tenantId ?? null,
       conversationId: fixed.conversationId,
       fixedScheduleTarget: fixed.conversationId,
-      fixedScheduleAdmission: 'admitted',
+      fixedScheduleAdmission: 'admitted' as const,
       jobCreatedAt: new Date(fixed.createdAt),
       'fixedJob.streamId': fixed.streamId,
       'fixedJob.createdAt': fixed.createdAt,
@@ -1020,7 +1048,7 @@ export function createTriggerRuns(mongoose: typeof import('mongoose')): TriggerR
             ...(fixed && { fixedResumeAttempt: fixed.attempt }),
           },
         },
-        { new: true, ...(fixed ? resumeWrite : { timestamps: false }) },
+        { returnDocument: 'after', ...(fixed ? resumeWrite : { timestamps: false }) },
       );
       return claimed == null ? { conflict: 'not-paused' } : { capacitySlot };
     } catch (error) {
@@ -1201,7 +1229,7 @@ export function createTriggerRuns(mongoose: typeof import('mongoose')): TriggerR
         },
         $unset: { capacitySlot: 1, resumeClaimedAt: 1, ...(fixed && { fixedResumeAttempt: 1 }) },
       },
-      { new: false, ...(fixed && { writeConcern: { w: 'majority', j: true } }) },
+      { returnDocument: 'before', ...(fixed && { writeConcern: { w: 'majority', j: true } }) },
     );
     if (paused == null) return null;
     // The row's own fire time: a pause is repeated every sweep for as long as it waits.
@@ -1225,7 +1253,7 @@ export function createTriggerRuns(mongoose: typeof import('mongoose')): TriggerR
     const now = new Date();
     const privateDrain = terminal && 'streamId' in terminal ? terminal : undefined;
     if (privateDrain && (!requireFixedDrain || !matchesOccurrence(at, privateDrain))) return null;
-    const live = {
+    const live: QueryFilter<IScheduleRun> = {
       ...at,
       ...(privateDrain
         ? {
@@ -1306,11 +1334,11 @@ export function createTriggerRuns(mongoose: typeof import('mongoose')): TriggerR
             tenantId: terminal.tenantId ?? null,
             fixedScheduleTarget: terminal.conversationId,
             jobCreatedAt: new Date(terminal.createdAt),
-            fixedScheduleAdmission: 'admitted',
+            fixedScheduleAdmission: 'admitted' as const,
           }
         : undefined;
     const write = async (provider?: string) => {
-      const match = exact
+      const match: QueryFilter<IScheduleRun> = exact
         ? {
             $and: [
               live,
@@ -1327,7 +1355,7 @@ export function createTriggerRuns(mongoose: typeof import('mongoose')): TriggerR
                   ...(privateDrain
                     ? [
                         {
-                          abortSource: 'deletion',
+                          abortSource: 'deletion' as const,
                           fixedStopAttempt: null,
                           fixedStopExecution: provider,
                         },
@@ -1335,7 +1363,7 @@ export function createTriggerRuns(mongoose: typeof import('mongoose')): TriggerR
                     : []),
                   // Other abort sources can still settle through the legacy path, but
                   // cannot turn a staged drain into a terminal certificate.
-                  ...(!provider ? [{ abortSource: { $ne: 'stop' } }] : []),
+                  ...(!provider ? [{ abortSource: { $ne: 'stop' as const } }] : []),
                 ],
               },
               ...(provider && !privateDrain
@@ -1365,9 +1393,11 @@ export function createTriggerRuns(mongoose: typeof import('mongoose')): TriggerR
             }
           : patch;
       };
-      const options = provider
-        ? { new: true, writeConcern: { w: 'majority' as const, j: true } }
-        : { new: true };
+      const options = (
+        provider
+          ? { returnDocument: 'after', writeConcern: { w: 'majority', j: true } }
+          : { returnDocument: 'after' }
+      ) satisfies QueryOptions;
       let row = await Run()
         .findOneAndUpdate(
           { ...match, ...(overridable ? { $nor: refusals() } : {}) },
@@ -1457,7 +1487,7 @@ export function createTriggerRuns(mongoose: typeof import('mongoose')): TriggerR
   ): Promise<Array<Pick<TriggerRun, RecentField>>> {
     const { kind, id } = scope.subject;
     if (kind !== 'subscription' || limit < 1) return [];
-    const of = { kind, subject: id };
+    const of = { kind: 'subscription' as const, subject: id };
     const rows = await Run()
       .find({ ...of, user: scope.owner, tenantId: scope.tenantId })
       .sort({ firedAt: -1 })
@@ -1473,7 +1503,7 @@ export function createTriggerRuns(mongoose: typeof import('mongoose')): TriggerR
   ): Promise<Array<{ key: string; run: Pick<TriggerRun, RecentField> }>> {
     const { kind, id } = scope.subject;
     if (kind !== 'subscription' || keys.length === 0) return [];
-    const of = { kind, subject: id };
+    const of = { kind: 'subscription' as const, subject: id };
     // A gathered delivery names the delivery its window joined; only that one ran.
     const Delivery = mongoose.models.AgentTriggerDelivery as Model<{
       deliveryKey: string;
@@ -1588,7 +1618,7 @@ export function createTriggerRuns(mongoose: typeof import('mongoose')): TriggerR
         },
         { $set: { 'reply.state': 'sending', 'reply.at': new Date() } },
         {
-          new: true,
+          returnDocument: 'after',
           timestamps: false,
           projection: {
             reply: 1,
@@ -1623,7 +1653,7 @@ export function createTriggerRuns(mongoose: typeof import('mongoose')): TriggerR
     if (scope.subjects.length === 0) return { running: [], answered: false };
     return runAsSystem(async () => {
       const eligible = {
-        kind: 'subscription',
+        kind: 'subscription' as const,
         subject: { $in: scope.subjects },
         scheduledFor: { $lte: new Date(scope.cutoff) },
         $and: [
@@ -1706,6 +1736,7 @@ export function createTriggerRuns(mongoose: typeof import('mongoose')): TriggerR
     confirmManualAdmission,
     declineAdmission,
     detail,
+    withhold,
     abort,
     abortSaved,
     claim,

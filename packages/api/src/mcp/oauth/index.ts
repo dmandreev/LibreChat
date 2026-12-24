@@ -16,3 +16,4 @@ export * from './access';
 export * from './publication';
 export * from './scope';
 export * from './callback';
+export * from './errors';

@@ -1,7 +1,7 @@
 const express = require('express');
 const passport = require('passport');
 const request = require('supertest');
-const { logger } = require('@librechat/data-schemas');
+const { logger, getProtectedTelemetryScope } = require('@librechat/data-schemas');
 const { ErrorTypes, outputProtectionSchema } = require('librechat-data-provider');
 const {
   AgentTriggerExecutionError,
@@ -10,6 +10,8 @@ const {
   createAgentTriggerExecutionHost,
   generateAgentTriggerToken,
   generateShortLivedToken,
+  isTriggered,
+  isScheduleFireRequest,
 } = require('@librechat/api');
 
 const owner = { _id: 'trigger-owner', tenantId: 'tenant-1', role: 'USER', termsAccepted: true };
@@ -40,6 +42,7 @@ jest.mock('~/server/middleware', () => ({
   messageIpLimiter: mockPass,
   messageUserLimiter: mockPass,
   validateConvoAccess: mockPass,
+  validateChatConvoAccess: mockPass,
   canAccessAgentFromBody: () => mockPass,
   buildEndpointOption: jest.fn((...args) => mockPass(...args)),
 }));
@@ -56,6 +59,9 @@ jest.mock('~/server/services/OpenIDSessionRefresh', () => ({
 }));
 jest.mock('~/server/controllers/agents/request', () => jest.fn());
 jest.mock('~/server/controllers/agents/resume', () => jest.fn());
+jest.mock('~/server/services/Agents/balance', () => ({
+  admitResume: ({ resume }) => resume,
+}));
 jest.mock('~/server/controllers/agents/steer', () =>
   Object.assign(mockPass, {
     SteerDeliveryController: mockPass,
@@ -77,9 +83,11 @@ jest.mock('~/server/services/Responses', () => ({
 }));
 jest.mock('../openai', () => require('express').Router());
 jest.mock('../responses', () => require('express').Router());
+jest.mock('../a2a', () => require('express').Router());
 jest.mock('../management', () => require('express').Router());
 jest.mock('../conversations', () => require('express').Router());
 jest.mock('../skills', () => require('express').Router());
+jest.mock('../files', () => require('express').Router());
 jest.mock('../v1', () => ({ v1: require('express').Router() }));
 
 const jwtLogin = require('~/strategies/jwtStrategy');
@@ -194,14 +202,20 @@ describe.each(['fire', 'continue'])('non-schedule %s output protection', (mode) 
     }
   });
 
-  it('reaches the ordinary controller with output protection off', async () => {
+  it('reaches the controller with telemetry withheld even when output protection is off', async () => {
+    const controllerScope = jest.fn(() => getProtectedTelemetryScope());
+    controller.mockImplementation((req, res) => {
+      controllerScope();
+      res.json({ status: 'started', streamId: conversationId, conversationId });
+    });
     const { dispatch } = delivery(mode);
     await expect(dispatch()).resolves.toMatchObject({ mode, status: 'started', conversationId });
     expect(buildEndpointOption).toHaveBeenCalledTimes(1);
     expect(controller).toHaveBeenCalledTimes(1);
+    expect(controllerScope.mock.results[0].value).toBeDefined();
     const [req] = controller.mock.calls[0];
-    expect(req._isAgentTrigger).toBe(true);
-    expect(req._isScheduledFire).toBe(false);
+    expect(isTriggered(req)).toBe(true);
+    expect(isScheduleFireRequest(req)).toBe(false);
     expect(req.user).toMatchObject({ id: owner._id, tenantId: owner.tenantId });
     expect(req.body).toMatchObject(
       mode === 'fire'

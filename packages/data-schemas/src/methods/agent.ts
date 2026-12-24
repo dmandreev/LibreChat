@@ -3,6 +3,7 @@ import {
   CacheKeys,
   Constants,
   EToolResources,
+  isAgentToolResourceKey,
   PermissionBits,
   PrincipalType,
   ResourceType,
@@ -11,7 +12,14 @@ import {
   isActionTool,
   pruneSubagentReferences,
 } from 'librechat-data-provider';
-import type { FilterQuery, Model, PipelineStage, ProjectionType, Types } from 'mongoose';
+import type {
+  QueryFilter,
+  QueryOptions,
+  Model,
+  PipelineStage,
+  ProjectionType,
+  Types,
+} from 'mongoose';
 import type { AgentSortOption, AgentToolResources } from 'librechat-data-provider';
 import type { IAgent, IAclEntry, IMongoFile, IUser, ActionQuery, CacheStore } from '~/types';
 import type { AuthorOrderRecord, AuthorOversizeRecord } from '~/utils/authorOrder';
@@ -30,12 +38,17 @@ import {
   slicePackedIds,
 } from '~/utils/authorOrder';
 import { evictAuthUserDocsForUsers, isAuthUserDocCacheEnabled } from '~/utils/eviction';
+import { createSkillLease, releaseSkillActivations, untrackInstalls } from './installs';
 import { withCodeEnvironmentReferences } from './codeEnvironment';
 import { OWNER_ACL_PERMISSION_BIT_SUPERSETS } from './aclEntry';
 import { tenantSafeBulkWrite } from '~/utils/tenantBulkWrite';
 import { releaseAgentFavorites } from '~/utils/favorites';
+import { isValidObjectIdString } from '~/utils/objectId';
 import { holdFiles, holdScope } from './fileHolds';
+import { createAgentModel } from '~/models/agent';
 import { filterExistingSkillIds } from './skill';
+import { createListingMethods } from './listing';
+import { purgeUsage } from './usageScope';
 import logger from '~/config/winston';
 
 const { mcp_delimiter } = Constants;
@@ -308,8 +321,13 @@ export interface RevertAgentVersionOptions {
   tools?: string[];
   /** Index resolved for `tools`. Derived from the restored tools when omitted. */
   mcpServerNames?: string[];
+  mcpServerGrants?: IAgent['mcpServerGrants'];
+  /** File lists cleaned for this user; replace the ones the restore would carry over. */
+  tool_resources?: IAgent['tool_resources'];
   /** The revision the caller authorized against; the restore is refused once it moves. */
   expectedUpdatedAt?: Date;
+  /** Recorded on the version that saves the state the restore replaces. */
+  updatingUserId?: string;
 }
 
 export class AgentRevisionConflictError extends Error {
@@ -317,6 +335,17 @@ export class AgentRevisionConflictError extends Error {
   constructor(message = 'Agent was modified while reverting; reload and try again') {
     super(message);
     this.name = 'AgentRevisionConflictError';
+  }
+}
+
+/** MongoDB codes for a write whose command or resulting document passes the 16 MB limit. */
+const DOCUMENT_TOO_LARGE_CODES: ReadonlySet<number> = new Set([10334, 17280, 17419, 17420]);
+
+export class AgentDocumentTooLargeError extends Error {
+  readonly statusCode = 413;
+  constructor(message = 'Nothing was restored: the agent would pass the database size limit') {
+    super(message);
+    this.name = 'AgentDocumentTooLargeError';
   }
 }
 
@@ -735,7 +764,7 @@ async function removeAgentIdsFromEdges(
   if (agentIds.length === 0) {
     return;
   }
-  const filter: FilterQuery<IAgent> = {
+  const filter: QueryFilter<IAgent> = {
     /** `null` pins the cleanup to tenantless graphs (matches a missing field). */
     ...(tenantId !== undefined ? { tenantId } : {}),
     $or: [
@@ -817,18 +846,18 @@ export interface AgentDeps {
   /** Returns resource IDs solely owned by the given user. From createAclEntryMethods. */
   getSoleOwnedResourceIds: (
     userObjectId: Types.ObjectId,
-    resourceTypes: string | string[],
+    resourceTypes: ResourceType | ResourceType[],
   ) => Promise<Types.ObjectId[]>;
   /** Resolves ACL principals. Kept inside data-schemas so callers pass plain identity. */
   getUserPrincipals: (params: {
     userId: string | Types.ObjectId;
     role?: string | null;
     idOnTheSource?: string | null;
-  }) => Promise<Array<{ principalType: string; principalId?: string | Types.ObjectId }>>;
+  }) => Promise<Array<{ principalType: PrincipalType; principalId?: string | Types.ObjectId }>>;
   /** Resolves ACL-visible resources. Kept inside data-schemas so callers use logical IDs. */
   findAccessibleResources: (
-    principals: Array<{ principalType: string; principalId?: string | Types.ObjectId }>,
-    resourceType: string,
+    principals: Array<{ principalType: PrincipalType; principalId?: string | Types.ObjectId }>,
+    resourceType: ResourceType,
     requiredPermissions: number,
     resourceIds?: Types.ObjectId[],
   ) => Promise<Types.ObjectId[]>;
@@ -845,10 +874,9 @@ export interface AgentDeps {
 
 /** Plain projection used to discover runnable agent graphs without exposing Mongoose. */
 /** The agent fields a models list reads. */
-export type AgentModelSummary = Pick<
-  IAgent,
-  '_id' | 'id' | 'name' | 'description' | 'provider' | 'author'
-> & { createdAt?: Date };
+export type AgentModelSummary = Pick<IAgent, '_id' | 'id' | 'name' | 'description' | 'provider'> & {
+  createdAt?: Date;
+};
 
 export interface AgentGraphNode {
   id: string;
@@ -871,9 +899,11 @@ export interface AgentGraphAccess {
   idOnTheSource?: string | null;
 }
 
-declare const agentGraphAccessContext: unique symbol;
+const agentGraphAccessContext: unique symbol = Symbol('agentGraphAccessContext');
 /** Opaque resolved ACL context. Only data-schemas creates or consumes its contents. */
-export type AgentGraphAccessContext = { readonly [agentGraphAccessContext]: true };
+export type AgentGraphAccessContext = {
+  readonly [agentGraphAccessContext]: Awaited<ReturnType<AgentDeps['getUserPrincipals']>>;
+};
 
 /**
  * Extracts unique MCP server names from tools array.
@@ -1032,59 +1062,30 @@ function operatorsMutateDocument(
   return false;
 }
 
-/**
- * Check if a version already exists in the versions array, excluding timestamp and author fields.
- */
-function isDuplicateVersion(
-  updateData: Record<string, unknown>,
-  currentData: Record<string, unknown>,
-  versions: Record<string, unknown>[],
-  actionsHash: string | null = null,
-): Record<string, unknown> | null {
-  if (!versions || versions.length === 0) {
-    return null;
-  }
+/** Version metadata, which says nothing about the state a version holds. */
+const VERSION_METADATA_FIELDS: readonly string[] = [
+  '_id',
+  'id',
+  'createdAt',
+  'updatedAt',
+  'author',
+  'updatedBy',
+  'created_at',
+  'updated_at',
+  '__v',
+  'versions',
+  'actionsHash',
+];
 
-  const excludeFields = [
-    '_id',
-    'id',
-    'createdAt',
-    'updatedAt',
-    'author',
-    'updatedBy',
-    'created_at',
-    'updated_at',
-    '__v',
-    'versions',
-    'actionsHash',
-  ];
-
-  const {
-    $push: _$push,
-    $pull: _$pull,
-    $addToSet: _$addToSet,
-    $unset,
-    ...directUpdates
-  } = updateData;
-
-  if (Object.keys(directUpdates).length === 0 && !hasOperatorKeys($unset) && !actionsHash) {
-    return null;
-  }
-
-  const wouldBeVersion = { ...currentData, ...directUpdates } as Record<string, unknown>;
-  if (hasOperatorKeys($unset)) {
-    for (const path of Object.keys($unset as Record<string, unknown>)) {
-      deleteDocumentPath(wouldBeVersion, path);
-    }
-  }
-  const lastVersion = versions[versions.length - 1] as Record<string, unknown>;
-
-  if (actionsHash && lastVersion.actionsHash !== actionsHash) {
-    return null;
-  }
-
+/** Whether `version` holds the same state as `wouldBeVersion`, ignoring version metadata. */
+function holdsState(
+  wouldBeVersion: Record<string, unknown>,
+  lastVersion: Record<string, unknown>,
+): boolean {
   const allFields = new Set([...Object.keys(wouldBeVersion), ...Object.keys(lastVersion)]);
-  const importantFields = Array.from(allFields).filter((field) => !excludeFields.includes(field));
+  const importantFields = Array.from(allFields).filter(
+    (field) => !VERSION_METADATA_FIELDS.includes(field),
+  );
 
   let isMatch = true;
   for (const field of importantFields) {
@@ -1178,7 +1179,71 @@ function isDuplicateVersion(
     }
   }
 
-  return isMatch ? lastVersion : null;
+  return isMatch;
+}
+
+/**
+ * Check if a version already exists in the versions array, excluding timestamp and author fields.
+ */
+function isDuplicateVersion(
+  updateData: Record<string, unknown>,
+  currentData: Record<string, unknown>,
+  versions: Record<string, unknown>[],
+  actionsHash: string | null = null,
+): Record<string, unknown> | null {
+  if (!versions || versions.length === 0) {
+    return null;
+  }
+
+  const {
+    $push: _$push,
+    $pull: _$pull,
+    $addToSet: _$addToSet,
+    $unset,
+    ...directUpdates
+  } = updateData;
+
+  if (Object.keys(directUpdates).length === 0 && !hasOperatorKeys($unset) && !actionsHash) {
+    return null;
+  }
+
+  const wouldBeVersion = { ...currentData, ...directUpdates } as Record<string, unknown>;
+  if (hasOperatorKeys($unset)) {
+    for (const path of Object.keys($unset as Record<string, unknown>)) {
+      deleteDocumentPath(wouldBeVersion, path);
+    }
+  }
+  const lastVersion = versions[versions.length - 1] as Record<string, unknown>;
+
+  if (actionsHash && lastVersion.actionsHash !== actionsHash) {
+    return null;
+  }
+
+  return holdsState(wouldBeVersion, lastVersion) ? lastVersion : null;
+}
+
+/** The part of an agent document a version entry holds. */
+function toVersionState(agent: Record<string, unknown>): Record<string, unknown> {
+  const {
+    __v,
+    _id,
+    id: _agentId,
+    versions: _versions,
+    author: _author,
+    marketplace: _marketplace,
+    ...state
+  } = agent;
+  return state;
+}
+
+/** Matches the file lists as read, so a restore cannot drop a file attached after the read. */
+function fileListFilter(toolResources: AgentToolResources | undefined): Record<string, unknown> {
+  return Object.fromEntries(
+    TOOL_RESOURCE_KEYS.map((key) => {
+      const ids = toolResources?.[key]?.file_ids;
+      return [`tool_resources.${key}.file_ids`, ids?.length ? ids : { $in: [null, []] }];
+    }),
+  );
 }
 
 /**
@@ -1227,12 +1292,16 @@ async function generateActionMetadataHash(
 }
 
 export interface GetAgent {
-  (searchParameter: FilterQuery<IAgent>): Promise<Omit<IAgent, 'versions'> | null>;
+  (searchParameter: QueryFilter<IAgent>): Promise<Omit<IAgent, 'versions'> | null>;
   (
-    searchParameter: FilterQuery<IAgent>,
+    searchParameter: QueryFilter<IAgent>,
     projection: ProjectionType<IAgent>,
+    /** `primary` reads from the primary, for a lookup that decides a write. */
+    options?: { primary?: boolean },
   ): Promise<IAgent | null>;
 }
+
+type AgentGrantInput = Record<string, unknown> & { mcpServerGrants?: IAgent['mcpServerGrants'] };
 
 type ExpectedMCPAccess = { names: string[]; updatedAt?: Date };
 
@@ -1251,13 +1320,13 @@ type UpdateAgentOptions = {
  *  so the result is never null. */
 export interface UpdateAgent {
   (
-    searchParameter: FilterQuery<IAgent>,
-    updateData: Record<string, unknown>,
+    searchParameter: QueryFilter<IAgent>,
+    updateData: AgentGrantInput,
     options: UpdateAgentOptions & { expectedMCPAccess: ExpectedMCPAccess },
   ): Promise<IAgent>;
   (
-    searchParameter: FilterQuery<IAgent>,
-    updateData: Record<string, unknown>,
+    searchParameter: QueryFilter<IAgent>,
+    updateData: AgentGrantInput,
     options?: UpdateAgentOptions,
   ): Promise<IAgent | null>;
 }
@@ -1268,17 +1337,19 @@ export function createAgentMethods(
 ): {
   findAgentIdentity: (agentId: string) => Promise<{ _id: string } | null>;
   getAgent: GetAgent;
+  /** The ids among `ids` of agents that exist, matched on `_id`, in one query. */
+  getExistingAgentIds: (ids: string[]) => Promise<string[]>;
   getAgentName: (
     id: string,
     tenantId?: string,
     viewer?: { userId: string },
   ) => Promise<string | undefined>;
-  getAgentVersions: (searchParameter: FilterQuery<IAgent>) => Promise<IAgent['versions'] | null>;
+  getAgentVersions: (searchParameter: QueryFilter<IAgent>) => Promise<IAgent['versions'] | null>;
   getAgentWithVersionCount: (
-    searchParameter: FilterQuery<IAgent>,
+    searchParameter: QueryFilter<IAgent>,
   ) => Promise<(IAgent & { version: number }) | null>;
   getAgents: (
-    searchParameter: FilterQuery<IAgent>,
+    searchParameter: QueryFilter<IAgent>,
     select?: string | Record<string, number>,
   ) => Promise<IAgent[]>;
   resolveAgentGraphAccess: (access: AgentGraphAccess) => Promise<AgentGraphAccessContext>;
@@ -1286,9 +1357,13 @@ export function createAgentMethods(
     ids: string[],
     access?: AgentGraphAccessContext,
   ) => Promise<AgentGraphNode[]>;
-  createAgent: (agentData: Record<string, unknown>) => Promise<IAgent>;
-  getAgentIdsByMCPServerName: (serverName: string) => Promise<Types.ObjectId[]>;
-  getAgentsWithMCPServerNames: () => Promise<Array<Pick<IAgent, '_id' | 'mcpServerNames'>>>;
+  createAgent: (agentData: AgentGrantInput) => Promise<IAgent>;
+  getAgentsByMCPServerName: (
+    serverName: string,
+  ) => Promise<Array<Pick<IAgent, '_id' | 'id' | 'author' | 'mcpServerGrants'>>>;
+  getAgentsWithMCPServerNames: () => Promise<
+    Array<Pick<IAgent, '_id' | 'author' | 'mcpServerNames' | 'mcpServerGrants'>>
+  >;
   getAgentModelSummaries: (
     agentIds: Array<Types.ObjectId | string>,
   ) => Promise<AgentModelSummary[]>;
@@ -1300,10 +1375,10 @@ export function createAgentMethods(
      *  still matches it. */
     previousAvatar?: { filepath: string; source: string } | null;
   }) => Promise<boolean>;
-  deleteAgent: (searchParameter: FilterQuery<IAgent>) => Promise<IAgent | null>;
+  deleteAgent: (searchParameter: QueryFilter<IAgent>) => Promise<IAgent | null>;
   deleteUserAgents: (userId: string) => Promise<void>;
   revertAgentVersion: (
-    searchParameter: FilterQuery<IAgent>,
+    searchParameter: QueryFilter<IAgent>,
     versionIndex: number,
     options?: RevertAgentVersionOptions,
   ) => Promise<IAgent>;
@@ -1313,11 +1388,13 @@ export function createAgentMethods(
     tool_resource,
     file_id,
     updatingUserId,
+    authorizedAgentObjectId,
   }: {
     agent_id: string;
     tool_resource: string;
     file_id: string;
     updatingUserId?: string;
+    authorizedAgentObjectId?: string;
   }) => Promise<IAgent>;
   getListAgentsByAccess: ({
     accessibleIds,
@@ -1337,6 +1414,8 @@ export function createAgentMethods(
     after?: string | null;
     includeSkillConfig?: boolean;
     includeExecutionConfig?: boolean;
+    /** Adds the id of the runtime an agent is bound to. It is for the server, never for a viewer. */
+    includeRuntime?: boolean;
     sort?: AgentListSortOption;
   }) => Promise<{
     object: string;
@@ -1387,6 +1466,7 @@ export function createAgentMethods(
   }) => Promise<string[]>;
 } {
   const { removeAllPermissions, getActions, getSoleOwnedResourceIds, isExternalSkillId } = deps;
+  const skillLease = createSkillLease(mongoose);
 
   function codeEnvironmentReferences(data: Record<string, unknown>): string[] {
     return [
@@ -1448,7 +1528,7 @@ export function createAgentMethods(
   /**
    * Create an agent with the provided data.
    */
-  async function createAgent(agentData: Record<string, unknown>): Promise<IAgent> {
+  async function createAgent(agentData: AgentGrantInput): Promise<IAgent> {
     const Agent = mongoose.models.Agent as Model<IAgent>;
     if (Array.isArray(agentData.skills) && agentData.skills.length > 0) {
       const prunedSkills = await filterExistingSkillIds(
@@ -1464,7 +1544,8 @@ export function createAgentMethods(
         agentData.skills_enabled = false;
       }
     }
-    const { author: _author, ...versionData } = agentData;
+    /** Identity and the takedown flag are not part of an agent's history. */
+    const { author: _author, _id: _docId, marketplace: _marketplace, ...versionData } = agentData;
     const timestamp = new Date();
     const initialAgentData = {
       ...agentData,
@@ -1483,6 +1564,9 @@ export function createAgentMethods(
       mcpServerNames:
         (agentData.mcpServerNames as string[] | undefined) ??
         extractMCPServerNames(agentData.tools as string[] | undefined),
+      ...(agentData.mcpServerGrants !== undefined && {
+        mcpServerGrants: agentData.mcpServerGrants,
+      }),
     };
 
     /** An agent keeps what its tool resources reference for as long as it lives. */
@@ -1515,12 +1599,24 @@ export function createAgentMethods(
    * pass `{}` (or a projection including `versions`) to read the full history.
    */
   const getAgent: GetAgent = async (
-    searchParameter: FilterQuery<IAgent>,
+    searchParameter: QueryFilter<IAgent>,
     projection: ProjectionType<IAgent> = { versions: 0 },
+    options?: { primary?: boolean },
   ): Promise<IAgent | null> => {
     const Agent = mongoose.models.Agent as Model<IAgent>;
-    return await Agent.findOne(searchParameter, projection).lean<IAgent>();
+    const query = Agent.findOne(searchParameter, projection);
+    return await (options?.primary ? query.read('primary') : query).lean<IAgent>();
   };
+
+  async function getExistingAgentIds(ids: string[]): Promise<string[]> {
+    const valid = ids.filter(isValidObjectIdString);
+    if (valid.length === 0) {
+      return [];
+    }
+    const Agent = mongoose.models.Agent as Model<IAgent>;
+    const found = await Agent.find({ _id: { $in: valid } }, { _id: 1 }).lean();
+    return found.map((agent) => agent._id.toString());
+  }
 
   /** Storage-neutral display name; user-facing callers supply a viewer to enforce VIEW ACLs. */
   async function getAgentName(
@@ -1552,7 +1648,7 @@ export function createAgentMethods(
    * when no agent matches the search parameter.
    */
   async function getAgentVersions(
-    searchParameter: FilterQuery<IAgent>,
+    searchParameter: QueryFilter<IAgent>,
   ): Promise<IAgent['versions'] | null> {
     const Agent = mongoose.models.Agent as Model<IAgent>;
     const result = await Agent.findOne(searchParameter, { versions: 1, _id: 0 }).lean<
@@ -1571,7 +1667,7 @@ export function createAgentMethods(
    * excluded here.
    */
   async function getAgentWithVersionCount(
-    searchParameter: FilterQuery<IAgent>,
+    searchParameter: QueryFilter<IAgent>,
   ): Promise<(IAgent & { version: number }) | null> {
     const Agent = mongoose.models.Agent as Model<IAgent>;
     const [agent] = await Agent.aggregate<IAgent & { version: number }>([
@@ -1586,7 +1682,7 @@ export function createAgentMethods(
    * Get multiple agent documents based on the provided search parameters.
    */
   async function getAgents(
-    searchParameter: FilterQuery<IAgent>,
+    searchParameter: QueryFilter<IAgent>,
     select?: string | Record<string, number>,
   ): Promise<IAgent[]> {
     const Agent = mongoose.models.Agent as Model<IAgent>;
@@ -1600,7 +1696,7 @@ export function createAgentMethods(
   async function resolveAgentGraphAccess(
     access: AgentGraphAccess,
   ): Promise<AgentGraphAccessContext> {
-    return (await deps.getUserPrincipals(access)) as unknown as AgentGraphAccessContext;
+    return { [agentGraphAccessContext]: await deps.getUserPrincipals(access) };
   }
 
   async function getAgentGraphNodes(
@@ -1648,10 +1744,7 @@ export function createAgentMethods(
     >();
     let visible = agents;
     if (access != null) {
-      const principals = access as unknown as Array<{
-        principalType: string;
-        principalId?: string | Types.ObjectId;
-      }>;
+      const principals = access[agentGraphAccessContext];
       const resourceIds = await deps.findAccessibleResources(
         principals,
         ResourceType.AGENT,
@@ -1690,14 +1783,16 @@ export function createAgentMethods(
     );
   }
 
-  /** Returns the ids of every agent referencing `serverName`, the candidate set
-   *  for agent-mediated MCP access checks. Index-covered by `mcpServerNames`. */
-  async function getAgentIdsByMCPServerName(serverName: string): Promise<Types.ObjectId[]> {
-    const Agent = mongoose.models.Agent as Model<IAgent>;
-    const agents = await Agent.find({ mcpServerNames: serverName }, { _id: 1 }).lean<
-      Array<Pick<IAgent, '_id'>>
-    >();
-    return agents.map((agent) => agent._id);
+  /** Every agent referencing `serverName`, the candidate set for agent-mediated MCP access
+   *  checks. Index-covered by `mcpServerNames`. */
+  async function getAgentsByMCPServerName(
+    serverName: string,
+  ): Promise<Array<Pick<IAgent, '_id' | 'id' | 'author' | 'mcpServerGrants'>>> {
+    const Agent = createAgentModel(mongoose);
+    return await Agent.find(
+      { mcpServerNames: serverName },
+      { id: 1, author: 1, mcpServerGrants: 1 },
+    ).lean<Array<Pick<IAgent, '_id' | 'id' | 'author' | 'mcpServerGrants'>>>();
   }
 
   /** Loads only the fields a models list shows, never the unbounded `versions` history. */
@@ -1707,7 +1802,7 @@ export function createAgentMethods(
     const Agent = mongoose.models.Agent as Model<IAgent>;
     return await Agent.find(
       { _id: { $in: agentIds } },
-      { id: 1, name: 1, description: 1, provider: 1, author: 1, createdAt: 1 },
+      { id: 1, name: 1, description: 1, provider: 1, createdAt: 1 },
     ).lean<AgentModelSummary[]>();
   }
 
@@ -1715,12 +1810,28 @@ export function createAgentMethods(
    *  calculations can start from the (typically small) set of agents that
    *  actually reference MCP servers instead of every accessible agent. */
   async function getAgentsWithMCPServerNames(): Promise<
-    Array<Pick<IAgent, '_id' | 'mcpServerNames'>>
+    Array<Pick<IAgent, '_id' | 'author' | 'mcpServerNames' | 'mcpServerGrants'>>
   > {
     const Agent = mongoose.models.Agent as Model<IAgent>;
-    return await Agent.find({ mcpServerNames: { $type: 'string' } }, { mcpServerNames: 1 }).lean<
-      Array<Pick<IAgent, '_id' | 'mcpServerNames'>>
-    >();
+    return await Agent.find(
+      { mcpServerNames: { $type: 'string' } },
+      { author: 1, mcpServerNames: 1, mcpServerGrants: 1 },
+    ).lean<Array<Pick<IAgent, '_id' | 'author' | 'mcpServerNames' | 'mcpServerGrants'>>>();
+  }
+
+  /** The hash a version entry records for the metadata of the agent's actions, if it has any. */
+  async function hashAgentActions(agentActions: string[] | undefined): Promise<string | null> {
+    const actionIds = (agentActions ?? [])
+      .map((action) => action.split(actionDelimiter)[1])
+      .filter(Boolean);
+    if (agentActions == null || actionIds.length === 0) {
+      return null;
+    }
+    const actions = await getActions({ actionId: actionIds }, true);
+    return generateActionMetadataHash(
+      agentActions,
+      actions as Array<{ action_id: string; metadata: Record<string, unknown> | null }>,
+    );
   }
 
   /**
@@ -1729,23 +1840,23 @@ export function createAgentMethods(
    * When an agent is updated, a copy of the current state will be saved to the versions array.
    */
   function updateAgent(
-    searchParameter: FilterQuery<IAgent>,
-    updateData: Record<string, unknown>,
+    searchParameter: QueryFilter<IAgent>,
+    updateData: AgentGrantInput,
     options: UpdateAgentOptions & { expectedMCPAccess: ExpectedMCPAccess },
   ): Promise<IAgent>;
   function updateAgent(
-    searchParameter: FilterQuery<IAgent>,
-    updateData: Record<string, unknown>,
+    searchParameter: QueryFilter<IAgent>,
+    updateData: AgentGrantInput,
     options?: UpdateAgentOptions,
   ): Promise<IAgent | null>;
   async function updateAgent(
-    searchParameter: FilterQuery<IAgent>,
-    updateData: Record<string, unknown>,
+    searchParameter: QueryFilter<IAgent>,
+    updateData: AgentGrantInput,
     options: UpdateAgentOptions = {},
   ): Promise<IAgent | null> {
     const Agent = mongoose.models.Agent as Model<IAgent>;
     const { updatingUserId = null, forceVersion = false, skipVersioning = false } = options;
-    const mongoOptions = { new: true, upsert: false };
+    const mongoOptions = { returnDocument: 'after', upsert: false } satisfies QueryOptions;
     /** Set when the update would snapshot a version identical to the newest one. The write
      *  still lands; only the `versions` entry is dropped. */
     let suppressedVersionEntry = false;
@@ -1760,7 +1871,8 @@ export function createAgentMethods(
     const currentRevision = (currentAgent as (IAgent & { updatedAt: Date }) | null)?.updatedAt;
     if (currentAgent) {
       const currentObject = currentAgent.toObject() as unknown as Record<string, unknown>;
-      const { __v, _id, id: __id, versions, author: _author, ...versionData } = currentObject;
+      const versions = currentObject.versions;
+      const versionData = toVersionState(currentObject);
       const { $push, $pull, $addToSet, $unset, ...directUpdates } = updateData;
 
       /** Self-heal: drop allowlist ids whose skill no longer exists in the
@@ -1792,7 +1904,7 @@ export function createAgentMethods(
         }
       }
 
-      // Sync mcpServerNames when tools are updated
+      // Sync MCP indexes when tools are updated
       if ((directUpdates as Record<string, unknown>).tools !== undefined) {
         /** Callers that authorized the tools pass resolved names; deriving from the key
          * alone cannot tell a config server's suffix from a real DB server name. */
@@ -1809,32 +1921,21 @@ export function createAgentMethods(
               );
         (directUpdates as Record<string, unknown>).mcpServerNames = mcpServerNames;
         updateData.mcpServerNames = mcpServerNames;
-      }
-
-      let actionsHash: string | null = null;
-
-      // Generate actions hash if agent has actions
-      if (currentAgent.actions && currentAgent.actions.length > 0) {
-        const actionIds = currentAgent.actions
-          .map((action: string) => {
-            const parts = action.split(actionDelimiter);
-            return parts[1];
-          })
-          .filter(Boolean);
-
-        if (actionIds.length > 0) {
-          try {
-            const actions = await getActions({ actionId: actionIds }, true);
-
-            actionsHash = await generateActionMetadataHash(
-              currentAgent.actions,
-              actions as Array<{ action_id: string; metadata: Record<string, unknown> | null }>,
-            );
-          } catch (error) {
-            logger.error('Error fetching actions for hash generation:', error);
-          }
+        const suppliedGrants = directUpdates.mcpServerGrants;
+        const grants =
+          !options.preserveMCPAccess && suppliedGrants !== undefined
+            ? suppliedGrants
+            : currentAgent.mcpServerGrants?.filter((grant) => mcpServerNames.includes(grant.name));
+        if (grants !== undefined) {
+          directUpdates.mcpServerGrants = grants;
+          updateData.mcpServerGrants = grants;
         }
       }
+
+      const actionsHash = await hashAgentActions(currentAgent.actions).catch((error) => {
+        logger.error('Error fetching actions for hash generation:', error);
+        return null;
+      });
 
       const shouldCreateVersion =
         !skipVersioning &&
@@ -2019,7 +2120,7 @@ export function createAgentMethods(
     previousAvatar?: { filepath: string; source: string } | null;
   }): Promise<boolean> {
     const Agent = mongoose.models.Agent as Model<IAgent>;
-    const searchParameter: FilterQuery<IAgent> = { id };
+    const searchParameter: QueryFilter<IAgent> = { id };
     if (previousAvatar === null) {
       searchParameter.avatar = null;
     } else if (previousAvatar !== undefined) {
@@ -2042,46 +2143,36 @@ export function createAgentMethods(
     tool_resource,
     file_id,
     updatingUserId,
+    authorizedAgentObjectId,
   }: {
     agent_id: string;
     tool_resource: string;
     file_id: string;
     updatingUserId?: string;
+    authorizedAgentObjectId?: string;
   }): Promise<IAgent> {
-    const Agent = mongoose.models.Agent as Model<IAgent>;
-    const searchParameter = { id: agent_id };
-    const agent = await getAgent(searchParameter);
-    if (!agent) {
+    if (typeof agent_id !== 'string' || !agent_id || !isAgentToolResourceKey(tool_resource)) {
+      throw new Error('Invalid agent resource link');
+    }
+    const current = await getAgent({ id: agent_id });
+    if (
+      !current ||
+      (authorizedAgentObjectId && current._id.toString() !== authorizedAgentObjectId)
+    ) {
       throw new Error('Agent not found for adding resource file');
     }
     const fileIdsPath = `tool_resources.${tool_resource}.file_ids`;
-    await Agent.updateOne(
-      {
-        id: agent_id,
-        [`${fileIdsPath}`]: { $exists: false },
-      },
-      {
-        $set: {
-          [`${fileIdsPath}`]: [],
-        },
-      },
+    const agent = await updateAgent(
+      { id: agent_id, _id: current._id },
+      { $addToSet: { tools: tool_resource, [fileIdsPath]: file_id } },
+      /** A full snapshot per file grows the document with the square of the file count,
+       *  toward MongoDB's 16 MB limit. */
+      { updatingUserId, skipVersioning: true },
     );
-
-    const updateDataObj: Record<string, unknown> = {
-      $addToSet: {
-        tools: tool_resource,
-        [fileIdsPath]: file_id,
-      },
-    };
-
-    const updatedAgent = await updateAgent(searchParameter, updateDataObj, {
-      updatingUserId,
-    });
-    if (updatedAgent) {
-      return updatedAgent;
-    } else {
+    if (!agent) {
       throw new Error('Agent not found for adding resource file');
     }
+    return agent;
   }
 
   /**
@@ -2116,7 +2207,7 @@ export function createAgentMethods(
 
     const updatePullData = { $pullAll: pullAllOps };
     const agentAfterPull = (await Agent.findOneAndUpdate(searchParameter, updatePullData, {
-      new: true,
+      returnDocument: 'after',
     }).lean()) as IAgent | null;
 
     if (!agentAfterPull) {
@@ -2205,7 +2296,7 @@ export function createAgentMethods(
 
     const Agent = mongoose.models.Agent as Model<IAgent>;
     const requested = new Set(file_ids);
-    const searchParameter: FilterQuery<IAgent> = {
+    const searchParameter: QueryFilter<IAgent> = {
       $or: TOOL_RESOURCE_KEYS.map((key) => ({
         [`tool_resources.${key}.file_ids`]: { $in: file_ids },
       })),
@@ -2236,7 +2327,7 @@ export function createAgentMethods(
   }
 
   /** Users whose favorites match, read only when their cached auth documents need evicting. */
-  async function findFavoriteHolders(filter: FilterQuery<unknown>): Promise<string[]> {
+  async function findFavoriteHolders(filter: QueryFilter<unknown>): Promise<string[]> {
     if (!isAuthUserDocCacheEnabled()) {
       return [];
     }
@@ -2244,14 +2335,66 @@ export function createAgentMethods(
     return ids.map(String);
   }
 
+  async function removeActionCredentials(ids: string[], tenantId: string | null): Promise<void> {
+    if (!ids.length) return;
+    const Action = mongoose.models.Action;
+    const Token = mongoose.models.Token;
+    const actions = await Action.find({ agent_id: { $in: ids }, tenantId })
+      .select('action_id')
+      .lean();
+    await Promise.all(
+      actions.flatMap((action) => {
+        const escaped = (action.action_id as string).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        return [
+          Token.deleteMany({
+            type: 'oauth',
+            tenantId,
+            identifier: { $regex: `^[^:]+:${escaped}$` },
+          }),
+          Token.deleteMany({
+            type: 'oauth_refresh',
+            tenantId,
+            identifier: { $regex: `^[^:]+:${escaped}:refresh$` },
+          }),
+        ];
+      }),
+    );
+    await Action.deleteMany({ agent_id: { $in: ids }, tenantId });
+  }
+
   /**
    * Deletes an agent based on the provided search parameter.
    */
-  async function deleteAgent(searchParameter: FilterQuery<IAgent>): Promise<IAgent | null> {
+  async function deleteAgent(searchParameter: QueryFilter<IAgent>): Promise<IAgent | null> {
     const Agent = mongoose.models.Agent as Model<IAgent>;
     const User = mongoose.models.User as Model<unknown>;
-    const agent = await Agent.findOneAndDelete(searchParameter);
+    const agent = await Agent.findOne(searchParameter);
     if (agent) {
+      await removeActionCredentials([agent.id], agent.tenantId ?? null);
+      /** A marketplace copy lets go of the skills it keeps on before it goes, so a failure keeps it for the retry. */
+      let released: boolean | undefined;
+      try {
+        released = await releaseSkillActivations(skillLease, mongoose, agent.author, [
+          agent._id.toString(),
+        ]);
+      } finally {
+        if (released !== false) {
+          await evictAuthUserDocsForUsers(deps.getCache, [agent.author]);
+        }
+      }
+      /** Keep the agent and its permissions discoverable for retry until cleanup succeeds. */
+      try {
+        /** A listing keeps its versions when its source goes, but can no longer cut new ones. */
+        await createListingMethods(mongoose).detachListingSource({
+          type: ResourceType.AGENT,
+          id: agent._id,
+        });
+        await untrackInstalls(mongoose, ResourceType.AGENT, [agent._id]);
+      } catch {
+        throw new Error('Failed to remove marketplace references');
+      }
+      await Agent.deleteOne({ _id: agent._id });
+      await purgeUsage(mongoose, 'agent', [agent.id], agent.tenantId ?? null);
       const deletedAgent = agent as unknown as { id: string; tenantId?: string };
       await Promise.all([
         removeAllPermissions({
@@ -2359,7 +2502,26 @@ export function createAgentMethods(
         await evictAuthUserDocsForUsers(deps.getCache, holders);
       }
 
+      for (const [tenant, ids] of idsByTenant) {
+        await removeActionCredentials(ids, tenant);
+      }
+      let released: boolean | undefined;
+      try {
+        released = await releaseSkillActivations(
+          skillLease,
+          mongoose,
+          userObjectId,
+          aclResourceIds.map((id) => id.toString()),
+        );
+      } finally {
+        if (released !== false) {
+          await evictAuthUserDocsForUsers(deps.getCache, [userId]);
+        }
+      }
+      await createListingMethods(mongoose).detachListingSources(ResourceType.AGENT, aclResourceIds);
+      await untrackInstalls(mongoose, ResourceType.AGENT, aclResourceIds);
       await Agent.deleteMany({ _id: { $in: agentObjectIds } });
+      for (const [tenant, ids] of idsByTenant) await purgeUsage(mongoose, 'agent', ids, tenant);
       /** ACL entries are the retry discovery key for sole-owned agents, so they go last. */
       await AclEntry.deleteMany({
         resourceType: { $in: [ResourceType.AGENT, ResourceType.REMOTE_AGENT] },
@@ -2386,6 +2548,7 @@ export function createAgentMethods(
     after = null,
     includeSkillConfig = false,
     includeExecutionConfig = false,
+    includeRuntime = false,
     sort: sortInput = 'recent',
   }: {
     accessibleIds?: Array<Types.ObjectId | string> | null;
@@ -2395,6 +2558,8 @@ export function createAgentMethods(
     after?: string | null;
     includeSkillConfig?: boolean;
     includeExecutionConfig?: boolean;
+    /** Adds the id of the runtime an agent is bound to. It is for the server, never for a viewer. */
+    includeRuntime?: boolean;
     sort?: AgentListSortOption;
   }): Promise<{
     object: string;
@@ -2441,6 +2606,10 @@ export function createAgentMethods(
       support_contact: 1,
       is_promoted: 1,
     };
+
+    if (includeRuntime) {
+      projection['sdk_runtime.id'] = 1;
+    }
 
     if (includeSkillConfig) {
       projection.skills = 1;
@@ -3195,7 +3364,7 @@ export function createAgentMethods(
     after: string | null;
   }> {
     const Agent = mongoose.models.Agent as Model<IAgent>;
-    const match: FilterQuery<IAgent> = {
+    const match: QueryFilter<IAgent> = {
       tenantId,
       ...(accessibleIds != null ? { _id: { $in: accessibleIds } } : {}),
     };
@@ -3243,12 +3412,16 @@ export function createAgentMethods(
   /**
    * Reverts an agent to a specific version in its version history.
    *
+   * The state the restore replaces is saved as a version by the same write, so files attached
+   * since the last save stay recoverable. No entry is added when the newest version already holds
+   * that state, or when the restore changes nothing.
+   *
    * The MCP server index is always rewritten for the restored tools rather than taken from
    * the snapshot: a snapshot may predate the index or name servers its tools no longer use,
    * and agent-scoped MCP access is granted from this index.
    */
   async function revertAgentVersion(
-    searchParameter: FilterQuery<IAgent>,
+    searchParameter: QueryFilter<IAgent>,
     versionIndex: number,
     options: RevertAgentVersionOptions = {},
   ): Promise<IAgent> {
@@ -3275,6 +3448,8 @@ export function createAgentMethods(
     delete revertToVersion.versions;
     delete revertToVersion.author;
     delete revertToVersion.updatedBy;
+    /** A takedown flag is not part of an agent's history; a revert never clears it. */
+    delete revertToVersion.marketplace;
 
     /** Version snapshots can predate skill deletions; restoring one verbatim
      *  would resurrect dangling allowlist ids that scope the catalog to
@@ -3298,6 +3473,9 @@ export function createAgentMethods(
     if (options.tools) {
       revertToVersion.tools = options.tools;
     }
+    if (options.tool_resources) {
+      revertToVersion.tool_resources = options.tool_resources;
+    }
     const restoredTools = Array.isArray(revertToVersion.tools)
       ? (revertToVersion.tools as string[])
       : (agent.tools ?? []);
@@ -3309,6 +3487,16 @@ export function createAgentMethods(
           ? (revertToVersion.mcpServerNames as string[])
           : (agent.mcpServerNames ?? []),
       );
+    const grants =
+      options.mcpServerGrants ??
+      agent.mcpServerGrants?.filter((grant) =>
+        (revertToVersion.mcpServerNames as string[]).includes(grant.name),
+      );
+    if (grants === undefined) {
+      delete revertToVersion.mcpServerGrants;
+    } else {
+      revertToVersion.mcpServerGrants = grants;
+    }
 
     const unsetOnRestore: Record<string, 1> = {};
     for (const field of [
@@ -3323,15 +3511,49 @@ export function createAgentMethods(
       'skills_scope',
       'skill_authoring_enabled',
       'text_only',
+      'allow_parameter_overrides',
+      'allow_caller_instructions',
+      'memory_access',
     ]) {
       if (!Object.prototype.hasOwnProperty.call(revertToVersion, field)) {
         unsetOnRestore[field] = 1;
       }
     }
-    const revertUpdate =
-      Object.keys(unsetOnRestore).length > 0
-        ? { $set: revertToVersion, $unset: unsetOnRestore }
-        : { $set: revertToVersion };
+    const currentObject = agent.toObject() as unknown as Record<string, unknown>;
+    /** Compared with empty objects kept: a version may hold `{}` where the document would drop it. */
+    const comparedObject = agent.toObject({ minimize: false }) as unknown as Record<
+      string,
+      unknown
+    >;
+    const compared = toVersionState(comparedObject);
+    const actionsHash = await hashAgentActions(agent.actions);
+    const history = comparedObject.versions as Record<string, unknown>[];
+    const newest = history[history.length - 1];
+    const isSaved =
+      newest != null &&
+      (!actionsHash || newest.actionsHash === actionsHash) &&
+      holdsState(compared, newest);
+    const written = Object.keys(revertToVersion);
+    const changesNothing =
+      Object.keys(unsetOnRestore).every((field) => compared[field] === undefined) &&
+      holdsState(Object.fromEntries(written.map((key) => [key, compared[key]])), revertToVersion);
+
+    const revertUpdate: Record<string, unknown> = { $set: revertToVersion };
+    if (Object.keys(unsetOnRestore).length > 0) {
+      revertUpdate.$unset = unsetOnRestore;
+    }
+    if (!isSaved && !changesNothing) {
+      revertUpdate.$push = {
+        versions: {
+          ...toVersionState(currentObject),
+          updatedAt: new Date(),
+          ...(actionsHash && { actionsHash }),
+          ...(options.updatingUserId && {
+            updatedBy: new mongoose.Types.ObjectId(options.updatingUserId),
+          }),
+        },
+      };
+    }
     await holdFiles(
       mongoose,
       toolResourceFileIds(revertToVersion),
@@ -3341,12 +3563,25 @@ export function createAgentMethods(
     const revertedAgent = await withCodeEnvironmentReferences(
       mongoose,
       codeEnvironmentReferences(revertToVersion),
-      async () =>
-        await Agent.findOneAndUpdate(
-          { ...searchParameter, _id: agent._id, updatedAt: originalRevision },
-          revertUpdate,
-          { new: true },
-        ).lean<IAgent>(),
+      async () => {
+        try {
+          return await Agent.findOneAndUpdate(
+            {
+              ...searchParameter,
+              _id: agent._id,
+              updatedAt: originalRevision,
+              ...fileListFilter(agent.tool_resources),
+            },
+            revertUpdate,
+            { returnDocument: 'after' },
+          ).lean<IAgent>();
+        } catch (error) {
+          if (DOCUMENT_TOO_LARGE_CODES.has((error as { code?: number }).code ?? 0)) {
+            throw new AgentDocumentTooLargeError();
+          }
+          throw error;
+        }
+      },
       async (agentAfterRevert, lostEnvironmentId) => {
         if (agentAfterRevert == null) {
           return;
@@ -3408,6 +3643,7 @@ export function createAgentMethods(
   return {
     findAgentIdentity,
     getAgent,
+    getExistingAgentIds,
     getAgentName,
     getAgentVersions,
     getAgentWithVersionCount,
@@ -3415,7 +3651,7 @@ export function createAgentMethods(
     resolveAgentGraphAccess,
     getAgentGraphNodes,
     createAgent,
-    getAgentIdsByMCPServerName,
+    getAgentsByMCPServerName,
     getAgentsWithMCPServerNames,
     getAgentModelSummaries,
     updateAgent,

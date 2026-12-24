@@ -169,6 +169,7 @@ const hidden = {
   },
 };
 const after = {
+  returnDocument: 'after',
   projection: {
     fixedJob: 0,
     fixedScheduleAdmission: 0,
@@ -179,10 +180,9 @@ const after = {
     fixedPausedDrainExecution: 0,
     checkpointNamespace: 0,
   },
-  returnDocument: 'after',
   returnOriginal: false,
 };
-const prior = { ...hidden, returnDocument: 'before', returnOriginal: true };
+const prior = { returnDocument: 'before', ...hidden, returnOriginal: true };
 const key = { scheduleId: 'sched_a', scheduledFor: at };
 const active = { ...key, status: { $in: ['started', 'requires_action'] } };
 const live = { ...active, fixedJob: null };
@@ -210,24 +210,18 @@ const unclaimed = (cutoff: Date) => ({
 /** The update that marks a run as settled with its subject. */
 const mark: Command = {
   method: 'updateOne',
-  args: [
-    key,
-    { $setOnInsert: { createdAt: now }, $set: { bookkept: true, updatedAt: now } },
-    hidden,
-  ],
+  args: [key, { $set: { bookkept: true, updatedAt: now } }, hidden],
 };
 /** The update that ends a run, with its operators in the order mongoose sends them. */
 const ending = (
   set: Record<string, unknown>,
   extra: { unset?: Record<string, 1>; add?: ScheduleMCPOutcome[] } = {},
 ): Record<string, unknown> => ({
-  $setOnInsert: { createdAt: now },
   $unset: { capacitySlot: 1, admissionOnly: 1, ...extra.unset },
   ...(extra.add && { $addToSet: { mcp: { $each: extra.add } } }),
   $set: { ...set, updatedAt: now },
 });
 const pausing = (set: Record<string, unknown> = {}): Record<string, unknown> => ({
-  $setOnInsert: { createdAt: now },
   $unset: { capacitySlot: 1, resumeClaimedAt: 1 },
   $set: { status: 'requires_action', ...set, updatedAt: now },
 });

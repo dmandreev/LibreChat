@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import type { FilterQuery, Model } from 'mongoose';
+import type { QueryFilter, Model } from 'mongoose';
 import type {
   AdminAuditLogEntry,
   AuditChainVerification,
@@ -16,8 +16,8 @@ import type {
 } from '~/types';
 import type { IndexBuildOptions } from '~/utils/retry';
 import { GENESIS_HASH, PLATFORM_CHAIN_KEY } from '~/schema/auditLog';
-import { createIndexesWithRetry } from '~/utils/retry';
 import { AUDIT_ACTION_CATEGORY } from '~/types/admin';
+import { createIndexGate } from '~/utils/gate';
 import logger from '~/config/winston';
 
 const DEFAULT_LIMIT = 100;
@@ -245,8 +245,8 @@ function clampLimit(limit?: number): number {
  * they degrade to a partition scan. The primary listing combines `chainKey` with
  * `seq`/`createdAt` pagination, so the scan stays bounded by the date window.
  */
-function buildFilter(chainKey: string, filters: AuditLogFilters): FilterQuery<IAuditLog> {
-  const query: FilterQuery<IAuditLog> = { chainKey };
+function buildFilter(chainKey: string, filters: AuditLogFilters): QueryFilter<IAuditLog> {
+  const query: QueryFilter<IAuditLog> = { chainKey };
 
   if (filters.category && filters.category.length > 0) {
     query.category = oneOrIn(filters.category);
@@ -293,9 +293,6 @@ function buildFilter(chainKey: string, filters: AuditLogFilters): FilterQuery<IA
 
   return query;
 }
-
-/** Longest wait on the request path for a peer's index build before an append fails open. */
-const AUDIT_INDEX_BUILD_DEADLINE_MS = 10_000;
 
 export interface AuditLogMethodOptions {
   /** Overrides for the append index build; tests shorten its polling and deadline. */
@@ -366,23 +363,10 @@ export function createAuditLogMethods(
    * the chain. Build the indexes once before the first append so serialization
    * never depends on a background build — letting Mongoose's own background
    * build settle first, so the two never overlap on a single-build engine. The
-   * wait for a peer's build is bounded, because this runs on the request path:
-   * past the deadline the append fails open below instead of holding the
-   * request. Memoized; reset on failure so a later write retries.
+   * wait is bounded, because this runs on the request path: past the deadline
+   * the append fails open below instead of holding the request.
    */
-  let indexPromise: Promise<unknown> | null = null;
-  function ensureIndexes(): Promise<unknown> {
-    if (!indexPromise) {
-      indexPromise = createIndexesWithRetry(model(), {
-        peerBuildDeadlineMs: AUDIT_INDEX_BUILD_DEADLINE_MS,
-        ...options.indexBuild,
-      }).catch((err) => {
-        indexPromise = null;
-        throw err;
-      });
-    }
-    return indexPromise;
-  }
+  const ensureIndexes = createIndexGate(model, options.indexBuild);
 
   async function recordAuditEntry(
     input: RecordAuditEntryInput,
@@ -506,7 +490,7 @@ export function createAuditLogMethods(
       typeof filters.cursor === 'number' && Number.isFinite(filters.cursor)
         ? filters.cursor
         : undefined;
-    const paged: FilterQuery<IAuditLog> =
+    const paged: QueryFilter<IAuditLog> =
       cursorSeq !== undefined ? { ...base, seq: { $lt: cursorSeq } } : base;
     const offset =
       cursorSeq === undefined && filters.offset && filters.offset > 0
@@ -536,7 +520,7 @@ export function createAuditLogMethods(
   ): Promise<AdminAuditLogEntry | null> {
     if (!OBJECT_ID_RE.test(id)) return null;
     const AuditLog = model();
-    const query: FilterQuery<IAuditLog> = { _id: id, chainKey: auditChainKey(tenantId) };
+    const query: QueryFilter<IAuditLog> = { _id: id, chainKey: auditChainKey(tenantId) };
     const doc = await AuditLog.findOne(query).lean<IAuditLog>();
     return doc ? toWire(doc) : null;
   }

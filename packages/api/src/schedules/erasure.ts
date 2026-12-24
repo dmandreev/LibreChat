@@ -13,6 +13,7 @@ import {
   RESUME_HANDOFF_STALE_MS,
 } from './types';
 import { createIdleRecoveryLoop, resolveIdleCeilingMs } from '~/agents/recovery';
+import { withDetachedTelemetry } from '~/protection/detached';
 import { cancelUnstartedFixedOccurrence } from './occurrence';
 import { registerShutdownTask } from '~/app/shutdown';
 
@@ -39,7 +40,7 @@ const TERMINAL_JOB_OUTCOMES: Record<string, 'success' | 'error' | 'interrupted' 
 };
 
 export interface ScheduleErasureSweep {
-  stop: () => void;
+  stop: () => Promise<void>;
   sweep: () => Promise<void>;
   /** A local delete left a `deleting` row behind: sweep again after one base interval instead of
    *  waiting out an idle back-off. Best effort, and local to this process. */
@@ -54,6 +55,9 @@ export interface ScheduleErasureDeps {
   eraseSettledSchedule?: ScheduleEngineDeps['eraseSettledSchedule'];
   drainFixedRun?: ScheduleEngineDeps['drainFixedRun'];
   reconcileFixedHolds?: ScheduleEngineDeps['reconcileFixedHolds'];
+  /** Returns true once process shutdown has started, refusing new starts and passes. */
+  isShuttingDown?: () => boolean;
+  registerShutdown?: typeof registerShutdownTask;
   methods: Pick<
     ScheduleMethods,
     | 'getDeletingSchedules'
@@ -457,13 +461,29 @@ async function replayUnbookkeptMCPRuns(deps: ScheduleErasureDeps): Promise<numbe
  * is still revisited within one base interval.
  */
 export function startScheduleErasureSweep(deps: ScheduleErasureDeps): ScheduleErasureSweep {
+  if (deps.isShuttingDown?.()) {
+    return {
+      sweep: async () => undefined,
+      hint: () => undefined,
+      stop: async () => undefined,
+    };
+  }
+
+  let stopped = false;
+  let stopping: Promise<void> | undefined;
+  const inFlight = new Set<Promise<unknown>>();
+  const isStopping = (): boolean => stopped || deps.isShuttingDown?.() === true;
+
   /**
    * One pass. Resolves true only when it confirmed there was nothing to do: no retained job, no
    * `deleting` schedule, no started or paused run old enough to examine, no unbookkept run, and no
    * step failed. A run still in flight is inspected and left alone, but catching one that died is
    * what the sweep is for, so it keeps the base interval, as does a failed step.
    */
-  async function pass(): Promise<boolean> {
+  const pass = withDetachedTelemetry(async (): Promise<boolean> => {
+    if (isStopping()) {
+      return true;
+    }
     let idle = true;
     try {
       await runAsSystem(async () => {
@@ -521,10 +541,22 @@ export function startScheduleErasureSweep(deps: ScheduleErasureDeps): ScheduleEr
       return false;
     }
     return idle;
-  }
+  }, 'schedule');
 
-  async function sweep(): Promise<void> {
-    await pass();
+  function sweep(): Promise<void> {
+    if (isStopping()) {
+      return Promise.resolve();
+    }
+    const promise = pass().then(() => undefined);
+    const settled = promise.then(
+      () => undefined,
+      () => undefined,
+    );
+    inFlight.add(settled);
+    void settled.finally(() => {
+      inFlight.delete(settled);
+    });
+    return promise;
   }
 
   // The first sweep comes one jittered interval after start, as before; the jitter also keeps
@@ -539,19 +571,39 @@ export function startScheduleErasureSweep(deps: ScheduleErasureDeps): ScheduleEr
     jitterMs: SWEEP_JITTER_MS,
     initialDelayMs: SWEEP_MS,
     scan: pass,
-    onError: (error) => logger.error('[schedules] erasure sweep failed:', error),
+    onError: withDetachedTelemetry((error: unknown) => {
+      logger.error('[schedules] erasure sweep failed:', error);
+    }, 'schedule'),
   });
   void loop.start();
 
   const engineSweep: ScheduleErasureSweep = {
     sweep,
-    hint: () => loop.hint(new Date(Date.now() + SWEEP_MS)),
-    stop: () => {
-      void loop.stop();
+    hint: () => {
+      if (!isStopping()) {
+        loop.hint(new Date(Date.now() + SWEEP_MS));
+      }
+    },
+    stop: (): Promise<void> => {
+      stopped = true;
+      if (stopping != null) {
+        return stopping;
+      }
+      stopping = (async () => {
+        await loop.stop();
+        while (inFlight.size > 0) {
+          await Promise.allSettled([...inFlight]);
+        }
+      })();
+      return stopping;
     },
   };
 
-  registerShutdownTask('schedule erasure sweep', () => engineSweep.stop(), { phase: 'pre-drain' });
+  (deps.registerShutdown ?? registerShutdownTask)(
+    'schedule erasure sweep',
+    () => engineSweep.stop(),
+    { phase: 'pre-drain' },
+  );
 
   return engineSweep;
 }

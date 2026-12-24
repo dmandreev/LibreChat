@@ -6,6 +6,7 @@ import {
 import type { AuthMethod, TwoFactorEnrollmentUpdate } from '@librechat/data-schemas';
 import type { Request, Response } from 'express';
 import type {
+  ConsumeTOTPStep,
   TwoFactorConfigReader,
   TwoFactorEnrollmentRequest,
   TwoFactorEnrollmentDependencies,
@@ -31,10 +32,12 @@ import {
   verifyTwoFactorLoginChallengeToken,
   readTwoFactorConfig,
 } from './twoFactor';
+import { sanitizeAzureUser } from '~/cdn/response';
 import { getAuthorizingCredential } from './gates';
 import { getRefreshGraceMs } from './localRefresh';
 import { sanitizeUserForResponse } from './user';
 import { clearCloudFrontCookies } from '~/cdn';
+import { acceptTOTP } from './totp';
 
 type LoginChallengeBody = { tempToken?: string; token?: string; backupCode?: string };
 type SetupBody = { token?: string };
@@ -129,14 +132,15 @@ export type EnrollmentUserWrite = (
 ) => Promise<StoredTwoFactorAccount | null>;
 
 export interface EnrollmentControllerDependencies
-  extends Omit<TwoFactorEnrollmentDependencies, 'getUserById' | 'getTOTPSecret' | 'verifyTOTP'> {
+  extends Omit<TwoFactorEnrollmentDependencies, 'getUserById' | 'getTOTPSecret'> {
+  endpoint?: string;
   getAppConfig?: TwoFactorConfigReader;
   updateUser: EnrollmentUserWrite;
   /** Resolves once no cached auth document from before the enrollment can be served. */
   awaitAuthUserDocEviction: (userId: string) => Promise<void>;
   getUserById: (userId: string, projection: string) => Promise<StoredTwoFactorAccount | null>;
   getTOTPSecret: (storedSecret: string | null | undefined) => Promise<string | null>;
-  verifyTOTP: (secret: string | null, token: string) => Promise<boolean>;
+  consumeTOTPStep: ConsumeTOTPStep;
   verifyBackupCode: (input: {
     user: StoredTwoFactorAccount;
     backupCode: string;
@@ -157,8 +161,8 @@ export interface EnrollmentControllerDependencies
   ) => Promise<string>;
 }
 
-const sanitizeUser = (user: StoredTwoFactorAccount) => ({
-  ...sanitizeUserForResponse(user),
+const sanitizeUser = (user: StoredTwoFactorAccount, endpoint?: string) => ({
+  ...sanitizeAzureUser(sanitizeUserForResponse(user), endpoint),
   id: user._id.toString(),
 });
 
@@ -259,7 +263,12 @@ export function createEnrollmentControllers(
       const secret = await deps.getTOTPSecret(user.totpSecret);
       let isVerified = false;
       if (token) {
-        isVerified = await deps.verifyTOTP(secret, token);
+        isVerified = await acceptTOTP(deps, {
+          userId: credential.userId,
+          storedSecret: user.totpSecret,
+          secret,
+          token,
+        });
       } else if (backupCode) {
         isVerified = await deps.verifyBackupCode({ user, backupCode });
       }
@@ -268,7 +277,7 @@ export function createEnrollmentControllers(
         return res.status(401).json({ message: 'Invalid 2FA code or backup code' });
       }
 
-      const userData = sanitizeUser(user);
+      const userData = sanitizeUser(user, deps.endpoint);
       const authToken = await deps.setAuthTokens(user._id, res, null, req, {
         authMethod: credential.authMethod,
       });
@@ -369,7 +378,7 @@ export function createEnrollmentControllers(
         return res.status(result.status).json({ message: result.message });
       }
 
-      const userData = sanitizeUser(result.user);
+      const userData = sanitizeUser(result.user, deps.endpoint);
       const retired = await retireForEnrollment(
         userId,
         result.user.twoFactorEnrolledAt ? new Date(result.user.twoFactorEnrolledAt) : undefined,
@@ -498,11 +507,13 @@ export interface OptInConfirmationDependencies
     EnrollmentControllerDependencies,
     | 'getUserById'
     | 'getTOTPSecret'
-    | 'verifyTOTP'
+    | 'matchTOTPStep'
+    | 'consumeTOTPStep'
     | 'updateUser'
     | 'findSession'
     | 'clearCloudFrontCookies'
     | 'awaitAuthUserDocEviction'
+    | 'endpoint'
   > {
   deleteAllUserSessions: (
     query: { userId: string },
@@ -579,7 +590,12 @@ export function createOptInTwoFactorConfirmation(deps: OptInConfirmationDependen
       }
 
       const secret = await deps.getTOTPSecret(secretSource);
-      if (!(await deps.verifyTOTP(secret, req.body?.token ?? ''))) {
+      const step = await deps.matchTOTPStep(secret, req.body?.token ?? '');
+      /** A staged secret starts its own step below; only the live one has a step to move past. */
+      if (
+        step === null ||
+        (!user.pendingTotpSecret && !(await deps.consumeTOTPStep(userId, secretSource, step)))
+      ) {
         return res.status(400).json({ message: 'Invalid token.' });
       }
 
@@ -592,6 +608,7 @@ export function createOptInTwoFactorConfirmation(deps: OptInConfirmationDependen
           twoFactorEnrolledAt: enrolledAt,
           pendingTotpSecret: null,
           pendingBackupCodes: [],
+          ...(user.pendingTotpSecret ? { totpLastStep: step } : {}),
           ...(user.pendingBackupCodes?.length ? { backupCodes: user.pendingBackupCodes } : {}),
         }),
         user.pendingTotpSecret
@@ -631,7 +648,9 @@ export function createOptInTwoFactorConfirmation(deps: OptInConfirmationDependen
         return res.status(401).json({ message: 'Unauthorized' });
       }
 
-      return res.status(200).json({ token: authToken, user: sanitizeUser(promoted) });
+      return res
+        .status(200)
+        .json({ token: authToken, user: sanitizeUser(promoted, deps.endpoint) });
     } catch (err) {
       logger.error('[confirm2FA]', err);
       if (!withdrawAfterCommit) {

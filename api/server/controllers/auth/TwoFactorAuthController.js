@@ -1,7 +1,11 @@
 const { getAppConfig } = require('~/server/services/Config');
-const { createEnrollmentControllers, clearCloudFrontCookies } = require('@librechat/api');
 const {
-  verifyTOTP,
+  createEnrollmentControllers,
+  clearCloudFrontCookies,
+  getAzureResponseEndpoint,
+} = require('@librechat/api');
+const {
+  matchTOTPStep,
   getTOTPSecret,
   verifyBackupCode,
   generateBackupCodes,
@@ -10,6 +14,7 @@ const { setAuthTokens } = require('~/server/services/AuthService');
 const {
   getUserById,
   updateUser,
+  consumeTOTPStep,
   updateTwoFactorEnrollment,
   findSession,
   deleteSession,
@@ -18,10 +23,12 @@ const {
 } = require('~/models');
 
 module.exports = createEnrollmentControllers({
+  endpoint: getAzureResponseEndpoint(process.env),
   getAppConfig,
   getUserById,
   getTOTPSecret,
-  verifyTOTP,
+  matchTOTPStep,
+  consumeTOTPStep,
   verifyBackupCode,
   generateBackupCodes,
   updateTwoFactorEnrollment,

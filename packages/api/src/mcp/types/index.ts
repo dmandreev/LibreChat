@@ -16,7 +16,12 @@ import type {
   TextContent,
   Tool,
 } from '@modelcontextprotocol/sdk/types.js';
-import type { SearchResultData, UIResource, TMCPAppOperationLimits } from 'librechat-data-provider';
+import type {
+  TFile,
+  SearchResultData,
+  UIResource,
+  TMCPAppOperationLimits,
+} from 'librechat-data-provider';
 import type { TokenMethods, IUser } from '@librechat/data-schemas';
 import type { LCTool } from '@librechat/agents';
 import type {
@@ -46,6 +51,7 @@ export type MCPOptions = z.infer<typeof MCPOptionsSchema> & {
     {
       title: string;
       description: string;
+      optional?: boolean;
     }
   >;
 };
@@ -163,6 +169,8 @@ export type Artifacts =
       };
       [Tools.web_search]?: SearchResultData;
       files?: Array<{ id: string; name: string }>;
+      /** Persisted MCP binary resources staged for attachment emission and code execution. */
+      mcp_files?: TFile[];
       session_id?: string;
       file_ids?: string[];
     }
@@ -206,8 +214,12 @@ export type ParsedServerConfig = MCPOptions & {
   dbId?: string;
   /** Origin of this server definition — determines trust level and placeholder resolution */
   source?: MCPServerSource;
+  /** Set by the registry when `proxy` is not the value librechat.yaml gives this server. */
+  storedProxy?: boolean;
   /** True if access is only via agent (not directly shared with user) */
   consumeOnly?: boolean;
+  /** Ids of the agents that give this user the server, set with `consumeOnly` on a single lookup. */
+  conveyedBy?: string[];
   /** True when inspection failed at startup; the server is known but not fully initialized */
   inspectionFailed?: boolean;
   /**
@@ -244,6 +256,15 @@ export type MCPRequestHeaderResolver = ((
   settle?: () => Promise<void>;
 };
 
+/** The cycle count one connection reports to. */
+export interface CycleCounter {
+  /** Counts a cycle; true when it reaches the limit and starts the cooldown. */
+  record: () => boolean;
+  /** Gives one cycle back, for an attempt that says nothing about a loop. */
+  release: () => void;
+  isBlocked: () => boolean;
+}
+
 export interface BasicConnectionOptions {
   resolveRequestHeaders?: MCPRequestHeaderResolver;
   serverName: string;
@@ -268,6 +289,8 @@ export interface BasicConnectionOptions {
   capabilityProfile?: import('../capabilities').MCPClientCapabilityProfile;
   /** Validated deployment limits captured for App-profile transport parsing. */
   operationLimits?: TMCPAppOperationLimits;
+  /** Counts this user's connection cycles apart from everyone else's. */
+  cycles?: CycleCounter;
 }
 
 /** User context for placeholder resolution in MCP connections (non-OAuth and OAuth alike) */

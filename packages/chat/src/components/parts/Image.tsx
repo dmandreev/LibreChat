@@ -1,5 +1,4 @@
 import React, { useState, useRef, useMemo, useEffect, useCallback } from 'react';
-import { apiBaseUrl } from 'librechat-data-provider';
 import { ArrowDownToLine, ImageOff } from 'lucide-react';
 import { cn, Button, Skeleton, useLocalize } from '@librechat/client';
 import type { CSSProperties } from 'react';
@@ -11,6 +10,7 @@ import {
   parseImageDimensions,
   getCachedImageDimensions,
 } from '../../core/dimensions';
+import { useMediaBase, useProtectedImage } from '../../react/parts/media';
 import { toAbsoluteFilePath } from '../../core/media';
 import DialogImage from './DialogImage';
 
@@ -24,6 +24,8 @@ export function _resetImageCaches(): void {
 
 export interface ImageProps {
   imagePath: string;
+  /** Drawn instead when `imagePath` cannot be loaded. */
+  fallbackPath?: string;
   altText: string;
   className?: string;
   alignRight?: boolean;
@@ -40,6 +42,7 @@ export interface ImageProps {
 
 const Image = ({
   imagePath,
+  fallbackPath,
   altText,
   className,
   alignRight = false,
@@ -51,12 +54,17 @@ const Image = ({
   const [isOpen, setIsOpen] = useState(false);
   const [loadedSrc, setLoadedSrc] = useState<string | null>(null);
   const [failedSrc, setFailedSrc] = useState<string | null>(null);
+  const [lostPath, setLostPath] = useState<string | null>(null);
+  const path = fallbackPath && lostPath === imagePath ? fallbackPath : imagePath;
   const triggerRef = useRef<HTMLButtonElement>(null);
 
   /** Root-relative server paths (`/images/...` static, `/api/...` downloads and
    *  share routes) are resolved against the API base so they load under a
    *  subpath deployment. */
-  const absoluteImageUrl = useMemo(() => toAbsoluteFilePath(imagePath, apiBaseUrl()), [imagePath]);
+  const base = useMediaBase();
+  const resolved = useMemo(() => toAbsoluteFilePath(path, base), [path, base]);
+  const image = useProtectedImage(resolved);
+  const absoluteImageUrl = image.url ?? '';
 
   const downloadImage = useCallback(async () => {
     if (!absoluteImageUrl) {
@@ -105,7 +113,7 @@ const Image = ({
     ? ({ '--chat-image-ratio': dims.height / dims.width } as CSSProperties)
     : undefined;
   const isPainted = loadedSrc === absoluteImageUrl || isImagePainted(absoluteImageUrl);
-  const hasError = absoluteImageUrl.length > 0 && failedSrc === absoluteImageUrl;
+  const hasError = image.failed || (absoluteImageUrl.length > 0 && failedSrc === absoluteImageUrl);
   const showSkeleton = hasDimensions && !isPainted && !hasError;
 
   const handleLoad = useCallback(
@@ -124,10 +132,14 @@ const Image = ({
   );
 
   const handleError = useCallback(() => {
+    if (fallbackPath && path !== fallbackPath) {
+      setLostPath(path);
+      return;
+    }
     if (absoluteImageUrl) {
       setFailedSrc(absoluteImageUrl);
     }
-  }, [absoluteImageUrl]);
+  }, [absoluteImageUrl, fallbackPath, path]);
 
   if (hasError) {
     const label = altText?.trim();
@@ -170,18 +182,27 @@ const Image = ({
     );
   }
 
+  /** A right-aligned image sits in a column that shrinks to its content, where a full-width frame
+   *  is as wide as the picture inside: nothing until it loads, and in Safari nothing after that
+   *  either, until something else lays the row out again. Its width comes from its size instead. */
+  const sized = alignRight
+    ? 'chat-image-sized chat-image-fit max-w-full'
+    : 'chat-image-sized w-full';
+
   return (
-    <div className={alignRight ? 'ms-auto' : undefined}>
+    <div className={alignRight ? 'ms-auto max-w-full' : undefined}>
       <button
         ref={triggerRef}
         type="button"
-        aria-label={`View ${altText} in dialog`}
+        aria-label={localize('com_ui_view_image_in_dialog', {
+          0: altText || localize('com_ui_image_preview'),
+        })}
         aria-haspopup="dialog"
         onClick={() => setIsOpen(true)}
         className={cn(
           'border-border-light text-text-secondary-alt relative mt-1 max-w-lg cursor-pointer overflow-hidden rounded-lg border shadow-md transition-shadow',
           'focus-visible:ring-text-primary focus-visible:ring-offset-surface-primary focus:outline-hidden focus-visible:ring-2 focus-visible:ring-offset-2',
-          hasDimensions ? 'chat-image-sized w-full' : 'w-fit',
+          hasDimensions ? sized : 'w-fit',
           className,
         )}
         style={ratio}
@@ -189,7 +210,7 @@ const Image = ({
         {showSkeleton && <Skeleton className="absolute inset-0" aria-hidden="true" />}
         <img
           alt={altText}
-          src={absoluteImageUrl}
+          src={image.url}
           onLoad={handleLoad}
           onError={handleError}
           className={cn(

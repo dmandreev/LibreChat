@@ -21,10 +21,12 @@ import {
   DEFAULT_OVERRIDE_CACHE_TTL,
   BASE_OVERRIDE_SENTINEL,
   _resetOverrideStrictCache,
+  withSourceIdentity,
   getAppConfigOptionsFromUser,
 } from './service';
 import { loadCustomEndpointsConfig } from '~/endpoints/custom/config';
 import { getProviderConfig } from '~/endpoints/config/providers';
+import { createEnvReferencePolicy } from './allowlist';
 import { expandCustomEndpoint } from './params';
 import { ConfigReloadError } from './loader';
 
@@ -80,6 +82,95 @@ function createDeps(overrides = {}) {
 
 describe('createAppConfigService', () => {
   describe('getAppConfig', () => {
+    it('hands a config merged from stored overrides on once, and not the base config', async () => {
+      const onConfigMerged = jest.fn();
+      const deps = createDeps({ onConfigMerged });
+      const { getAppConfig } = createAppConfigService(deps);
+      await getAppConfig();
+      expect(onConfigMerged).not.toHaveBeenCalled();
+
+      deps.getApplicableConfigs.mockResolvedValue([
+        {
+          principalType: PrincipalType.ROLE,
+          principalId: 'USER',
+          priority: 10,
+          overrides: { interface: { modelSelect: false } },
+        },
+      ]);
+      const merged = await getAppConfig({ role: 'USER' });
+      await getAppConfig({ role: 'USER' });
+      expect(onConfigMerged).toHaveBeenCalledTimes(1);
+      expect(onConfigMerged).toHaveBeenCalledWith(merged);
+    });
+
+    it('serves and caches what the check of a merged config returns', async () => {
+      const deps = createDeps({
+        onConfigMerged: async (config: AppConfig) => ({
+          ...config,
+          registration: { checked: true },
+        }),
+      });
+      const { getAppConfig } = createAppConfigService(deps);
+      deps.getApplicableConfigs.mockResolvedValue([
+        {
+          principalType: PrincipalType.ROLE,
+          principalId: 'USER',
+          priority: 10,
+          overrides: { interface: { modelSelect: false } },
+        },
+      ]);
+      const checked = expect.objectContaining({ registration: { checked: true } });
+      expect(await getAppConfig({ role: 'USER' })).toEqual(checked);
+      expect(await getAppConfig({ role: 'USER' })).toEqual(checked);
+      expect(deps.getApplicableConfigs).toHaveBeenCalledTimes(1);
+    });
+
+    it('keeps tenant usage coverage independent of user and role overrides', async () => {
+      const deps = createDeps();
+      const deployment = {
+        principalType: PrincipalType.ROLE,
+        principalId: BASE_CONFIG_PRINCIPAL_ID,
+        priority: 0,
+        overrides: { interface: { usageStats: true, usageStatsRetentionDays: 30 } },
+      };
+      const personal = {
+        principalType: PrincipalType.USER,
+        principalId: 'owner',
+        priority: 10,
+        overrides: { interface: { usageStats: false } },
+      };
+      deps.getApplicableConfigs
+        .mockResolvedValueOnce([deployment])
+        .mockResolvedValueOnce([deployment, personal])
+        .mockResolvedValueOnce([
+          deployment,
+          {
+            principalType: PrincipalType.ROLE,
+            principalId: 'USER',
+            priority: 5,
+            overrides: { interface: { usageStatsRetentionDays: 7 } },
+          },
+        ]);
+      let coverage: number | null = null;
+      const { getAppConfig } = createAppConfigService({
+        ...deps,
+        updateUsageCoverage: async (_tenant, _at, days) => {
+          coverage = days;
+        },
+      });
+      const read = async (userId: string) => {
+        const config = await getAppConfig({ userId });
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        return config.interfaceConfig;
+      };
+      expect((await read('first'))?.usageStats).toBe(true);
+      expect(coverage).toBe(30);
+      expect((await read('owner'))?.usageStats).toBe(false);
+      expect(coverage).toBe(30);
+      expect((await read('last'))?.usageStatsRetentionDays).toBe(7);
+      expect(coverage).toBe(30);
+    });
+
     it('reuses the base output policy object after loading a serialized principal config', async () => {
       const outputProtection = { version: 1, assistantText: { timeoutMs: 5000 } };
       const deps = createDeps();
@@ -137,6 +228,30 @@ describe('createAppConfigService', () => {
       expect(deps.loadBaseConfig).toHaveBeenCalledTimes(1);
       expect(deps.getApplicableConfigs).not.toHaveBeenCalled();
       expect(config).toEqual(deps._baseConfig);
+    });
+
+    it('scopes skill-sync sources in the base view and its env policy', async () => {
+      const sources = [
+        { id: 'global', token: '${GLOBAL_TOKEN}' },
+        { id: 'tenant-a', tenantId: 'tenant-a', token: '${TENANT_A_TOKEN}' },
+        { id: 'tenant-b', tenantId: 'tenant-b', token: '${TENANT_B_TOKEN}' },
+      ];
+      const deps = createDeps({
+        loadBaseConfig: jest.fn().mockResolvedValue({
+          config: { skillSync: { github: { sources } } },
+        }),
+      });
+      const { getAppConfig } = createAppConfigService(deps);
+      const scoped = await getAppConfig({ baseOnly: true, tenantId: 'tenant-a' });
+      const policy = createEnvReferencePolicy({ config: scoped.config });
+
+      expect(scoped.config?.skillSync?.github?.sources?.map((source) => source.id)).toEqual([
+        'global',
+        'tenant-a',
+      ]);
+      expect(
+        policy.allows('TENANT_B_TOKEN', ['mcpServers', 'remote', 'headers', 'Authorization']),
+      ).toBe(false);
     });
 
     it('serves tenant-scoped YAML custom endpoints only to their tenant', async () => {
@@ -1174,7 +1289,7 @@ describe('createAppConfigService', () => {
             legacyEntry === 'missing' ? undefined : legacyValue,
           );
           expect(
-            await legacyCache.get(`_OVERRIDE_:${tenant}:USER:uid1:base-v3:${scopeVersion}`),
+            await legacyCache.get(`_OVERRIDE_:${tenant}:USER:uid1:base-v4:${scopeVersion}`),
           ).toBe(BASE_OVERRIDE_SENTINEL);
 
           // A legacy replica can populate its own key after the new replica writes.
@@ -1380,7 +1495,7 @@ describe('createAppConfigService', () => {
       const cachedKeys = [...deps._cache._store.keys()];
       const overrideKey = cachedKeys.find((k) => k.includes('_OVERRIDE_:'));
       expect(overrideKey).toMatch(
-        /^app_config:_OVERRIDE_:__default__:global:uid1:base-v3:[a-f0-9]{64}$/,
+        /^app_config:_OVERRIDE_:__default__:global:uid1:base-v4:[a-f0-9]{64}$/,
       );
     });
 
@@ -1549,7 +1664,7 @@ describe('createAppConfigService', () => {
           k.includes('_OVERRIDE_:'),
         );
         expect(overrideKey).toMatch(
-          /^app_config:_OVERRIDE_:tenant-a:tenant:USER:base-v3:[a-f0-9]{64}$/,
+          /^app_config:_OVERRIDE_:tenant-a:tenant:USER:base-v4:[a-f0-9]{64}$/,
         );
         expect(overrideKey).not.toContain('__default__');
       });
@@ -1754,7 +1869,7 @@ describe('createAppConfigService', () => {
       expect([...deps._cache._store.keys()]).toEqual(
         expect.arrayContaining([
           expect.stringMatching(
-            /^app_config:_OVERRIDE_:__default__:global:USER:uid1:base-v3:[a-f0-9]{64}$/,
+            /^app_config:_OVERRIDE_:__default__:global:USER:uid1:base-v4:[a-f0-9]{64}$/,
           ),
         ]),
       );
@@ -2346,6 +2461,21 @@ describe('createAppConfigService', () => {
         DEFAULT_OVERRIDE_CACHE_TTL,
       );
     });
+  });
+});
+
+describe('withSourceIdentity', () => {
+  it('says that a loaded user has no external id, without changing the cached user', () => {
+    const cached: { id: string; idOnTheSource?: string | null } = { id: 'uid1' };
+    const user = withSourceIdentity(cached);
+    expect(user).toEqual({ id: 'uid1', idOnTheSource: null });
+    expect(cached).toEqual({ id: 'uid1' });
+    expect(getAppConfigOptionsFromUser(user)).toMatchObject({ idOnTheSource: null });
+  });
+
+  it('keeps an external id, and a user who was not found', () => {
+    expect(withSourceIdentity({ idOnTheSource: 'source' })).toEqual({ idOnTheSource: 'source' });
+    expect(withSourceIdentity(null)).toBeNull();
   });
 });
 

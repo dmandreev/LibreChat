@@ -117,14 +117,17 @@ export type AgentManagementError = {
 export const agentManagementCreateSchema: z.ZodType<
   AgentManagementCreate,
   AgentManagementCreateInput
-> = agentCreateSchema.omit({ instructionsPrompt: true }).extend({ model: z.string() }).strict();
+> = agentCreateSchema
+  .omit({ instructionsPrompt: true })
+  .extend({ model: z.string().min(1) })
+  .strict();
 export const agentManagementUpdateSchema: z.ZodType<AgentManagementUpdate> = agentUpdateSchema
   .omit({ instructionsPrompt: true })
   .extend({
     name: z.string().optional(),
     description: z.string().optional(),
     instructions: z.string().optional(),
-    model: z.string().optional(),
+    model: z.string().min(1).optional(),
     avatar: z.null().optional(),
   })
   .strict();
@@ -305,7 +308,10 @@ export function projectAgentManagementResponse(
     skill_authoring_enabled: source.skill_authoring_enabled,
     skills_scope: source.skills_scope,
     text_only: source.text_only,
+    allow_parameter_overrides: source.allow_parameter_overrides,
+    allow_caller_instructions: source.allow_caller_instructions,
     memory_scope: source.memory_scope,
+    memory_access: source.memory_access,
     agent_ids: source.agent_ids,
     edges: source.edges,
     end_after_tools: source.end_after_tools,

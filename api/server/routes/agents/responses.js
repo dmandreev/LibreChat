@@ -20,15 +20,11 @@
  * @see https://openresponses.org/specification
  */
 const express = require('express');
-const { logger } = require('@librechat/data-schemas');
-const { createStoredToolContinuation, admitResponsesOutputProtection } = require('@librechat/api');
-const db = require('~/models');
 const {
   createResponse,
   getResponse,
   listModels,
 } = require('~/server/controllers/agents/responses');
-const { checkBan, configMiddleware, requireTermsAcceptance } = require('~/server/middleware');
 const {
   createBackgroundResponseHandlers,
   authenticateBackgroundResponses,
@@ -37,25 +33,18 @@ const {
   checkAgentPermission,
   preAuthTenantMiddleware,
   requireRemoteAgentAuth,
-  checkRemoteAgentsFeature,
 } = require('./middleware');
+const { admitRun, callerAccess } = require('./run');
 
 const router = express.Router();
 const background = createBackgroundResponseHandlers({
   create: createResponse,
   retrieve: getResponse,
 });
-const continueTools = createStoredToolContinuation({
-  getMessage: db.getMessage,
-  logger,
-});
 
 router.use(preAuthTenantMiddleware);
 router.use(authenticateBackgroundResponses(requireRemoteAgentAuth));
-router.use(checkBan);
-router.use(requireTermsAcceptance);
-router.use(configMiddleware);
-router.use(checkRemoteAgentsFeature);
+router.use(callerAccess);
 
 /**
  * @route POST /v1/responses
@@ -98,13 +87,7 @@ router.use(checkRemoteAgentsFeature);
  *   "usage": { ... }
  * }
  */
-router.post(
-  '/',
-  admitResponsesOutputProtection,
-  checkAgentPermission,
-  continueTools,
-  background.create,
-);
+router.post('/', ...admitRun(background.create, [checkAgentPermission]));
 router.post('/:id/cancel', background.cancel);
 
 /**

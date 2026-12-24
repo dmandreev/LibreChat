@@ -8,6 +8,7 @@ import type { FlowStateManager } from '~/flow/manager';
 import type { MCPOAuthTargetDeps } from './target';
 import type { ServerRequest } from '~/types/http';
 import type { MCPOAuthHandler } from './handler';
+import { getSafeOAuthErrorCode, normalizeOAuthErrorCode } from './errors';
 import { getSafeErrorMetadata } from '~/utils/errors';
 import { setMCPOAuthCsrfCookie } from './callback';
 import { getMCPServerGeneration } from './cleanup';
@@ -166,6 +167,8 @@ export function createMCPOAuthInitiateHandler(
         undefined,
         allowedAddresses,
         tenantId,
+        undefined,
+        target.value.proxy,
       );
 
       logger.debug('[MCP OAuth] OAuth flow initiated', { oauthFlowId });
@@ -200,6 +203,7 @@ interface CallbackCompletion {
     persistBeforeComplete: Parameters<CompleteOAuthFlow>[4],
     rollbackPersistedTokens: Parameters<CompleteOAuthFlow>[5],
     dpopSessions?: Parameters<CompleteOAuthFlow>[7],
+    proxy?: Parameters<CompleteOAuthFlow>[8],
   ) => ReturnType<CompleteOAuthFlow>;
 }
 
@@ -210,7 +214,8 @@ interface CallbackDependencies {
     'parseFlowId' | 'resolveCallbackLocator' | 'retireCallbackLocator' | 'completeOAuthFlow'
   >;
   claimCallback: typeof claimMCPOAuthCallback;
-  completeAuthorization: (context: CallbackCompletion) => Promise<void>;
+  /** Resolves to the server it completed, whose title the success page shows. */
+  completeAuthorization: (context: CallbackCompletion) => Promise<Pick<MCPOptions, 'title'> | void>;
 }
 
 export function createMCPOAuthCallbackHandler(
@@ -219,8 +224,9 @@ export function createMCPOAuthCallbackHandler(
   const { getFlowManager, oauth, claimCallback, completeAuthorization } = deps;
   return async (req, res) => {
     const basePath = getBasePath();
+    const { serverName } = req.params;
+    const safeServerName = serverName.replace(/[\r\n]+/g, ' ');
     try {
-      const { serverName } = req.params;
       const { code, state, error: oauthError } = req.query;
 
       logger.debug('[MCP OAuth] Callback received', {
@@ -230,14 +236,20 @@ export function createMCPOAuthCallbackHandler(
         hasError: !!oauthError,
       });
 
-      const { providerError, authorizationCode } = oauthError
-        ? { providerError: String(oauthError), authorizationCode: null }
-        : { providerError: null, authorizationCode: typeof code === 'string' ? code : '' };
+      const hasProviderError = oauthError !== undefined && oauthError !== '';
+      const providerError = hasProviderError
+        ? (normalizeOAuthErrorCode(oauthError) ?? 'unknown_error')
+        : null;
+      const authorizationCode = !hasProviderError && typeof code === 'string' ? code : '';
+
       if (providerError === null && !authorizationCode) {
         return res.redirect(`${basePath}/oauth/error?error=missing_code`);
       }
       if (providerError !== null) {
-        logger.error('[MCP OAuth] OAuth error received');
+        logger.error(`[MCP OAuth] OAuth error received for ${safeServerName}: ${providerError}`, {
+          serverName: safeServerName,
+          error: providerError,
+        });
       }
       if (typeof state !== 'string' || !state) {
         return res.redirect(
@@ -281,6 +293,7 @@ export function createMCPOAuthCallbackHandler(
             persistBeforeComplete,
             rollbackPersistedTokens,
             dpopSessions,
+            proxy,
           ) =>
             oauth.completeOAuthFlow(
               flowId,
@@ -291,13 +304,15 @@ export function createMCPOAuthCallbackHandler(
               rollbackPersistedTokens,
               attempt,
               dpopSessions,
+              proxy,
             ),
         });
+      let server: Awaited<ReturnType<typeof complete>>;
       try {
         if (flowState.tenantId && !getTenantId()) {
-          await tenantStorage.run({ tenantId: flowState.tenantId }, complete);
+          server = await tenantStorage.run({ tenantId: flowState.tenantId }, complete);
         } else {
-          await complete();
+          server = await complete();
         }
       } catch (error) {
         await flowManager.failFlowIfCurrent(
@@ -305,15 +320,23 @@ export function createMCPOAuthCallbackHandler(
           'mcp_oauth',
           attempt.createdAt,
           attempt.state,
-          'OAuth callback failed',
+          getSafeOAuthErrorCode(error) ?? 'OAuth callback failed',
         );
         throw error;
       }
 
-      res.redirect(redirectUrl);
+      const title = server?.title?.trim();
+      /** `URLSearchParams` rather than `encodeURIComponent`, which throws on a lone surrogate. */
+      res.redirect(title ? `${redirectUrl}&${new URLSearchParams({ title })}` : redirectUrl);
     } catch (error) {
-      logger.error('[MCP OAuth] OAuth callback error', getSafeErrorMetadata(error));
-      res.redirect(`${basePath}/oauth/error?error=callback_failed`);
+      const errorCode = getSafeOAuthErrorCode(error);
+      const safeCode = errorCode ?? 'callback_failed';
+      logger.error(`[MCP OAuth] OAuth callback error for ${safeServerName}: ${safeCode}`, {
+        ...getSafeErrorMetadata(error),
+        serverName: safeServerName,
+        error: safeCode,
+      });
+      res.redirect(`${basePath}/oauth/error?error=${safeCode}`);
     }
   };
 }

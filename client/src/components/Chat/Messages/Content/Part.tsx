@@ -1,4 +1,5 @@
 import { memo } from 'react';
+import { clickHouseToolInfo } from '@librechat/chat/clickhouse';
 import { Part as ChatPart, extendPartRenderers, partRenderers } from '@librechat/chat/components';
 import type { StoredContentPart, TAttachment } from 'librechat-data-provider';
 import type { PartRenderers } from '@librechat/chat/components';
@@ -17,9 +18,9 @@ setAppApprovalHooks({
   useAskAnswerMode,
 });
 
-/** The chat package's renderers, plus this app's exact-operation CIBA approval card, which the
- *  package does not know. The card stays only while the call has no output. */
+/** ClickHouse tools use the package card; an unfinished CIBA call also shows exact approval. */
 export const renderers: PartRenderers = extendPartRenderers({
+  matchToolInfo: clickHouseToolInfo(),
   wrapTool: (card, props) => {
     const prepared = partRenderers().wrapTool?.(card, props) ?? card;
     const { toolCall } = props;
