@@ -826,7 +826,7 @@ export class MCPManager extends UserConnectionManager {
       user,
       customUserVars: args.customUserVars,
       requestBody: args.requestBody,
-      graphTokenResolver: args.graphTokenResolver,
+      graph: { ...args, serverName },
       allowedDomains,
       allowedAddresses,
       logPrefix: '[MCP][Discovery]',
@@ -2089,7 +2089,12 @@ export class MCPManager extends UserConnectionManager {
             ? (rawConfig as t.MCPOptions)
             : await preProcessGraphTokens(rawConfig as t.MCPOptions, {
                 user,
+                serverName,
                 graphTokenResolver,
+                oboIdentityContext,
+                upstreamTokenProvider,
+                upstreamTokenProviderResolver,
+                signal: options?.signal,
                 scopes: process.env.GRAPH_API_SCOPES,
               });
         const directBearerRecovery = usesDirectOpenIDBearerRecovery(rawConfig);
